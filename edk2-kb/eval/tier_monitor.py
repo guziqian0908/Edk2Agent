@@ -68,7 +68,7 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     agg = defaultdict(lambda: {
         "reqs": 0, "total_ms": [], "gen_ms": [], "tokens": [],
         "cite_checks": 0, "cite_invalid": 0,
-        "faith_checks": 0, "faith_unsupported": 0,
+        "faith_checks": 0, "faith_unsupported": 0, "review_failed": 0, "revised": 0,
         "empty": 0, "trunc": 0,
     })
     for rec in rows:
@@ -89,9 +89,15 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
             if rec.get("status") == "invalid":
                 a["cite_invalid"] += 1
         elif st == "faithfulness_check":
-            a["faith_checks"] += 1
-            if rec.get("status") == "unsupported":
-                a["faith_unsupported"] += 1
+            status = rec.get("status")
+            if status in ("ok", "checked", "unsupported", "flagged"):
+                a["faith_checks"] += 1
+                if status in ("unsupported", "flagged"):
+                    a["faith_unsupported"] += 1
+            if status in ("unavailable", "error", "incomplete") or rec.get("revision") == "unverified":
+                a["review_failed"] += 1
+            if rec.get("revision") == "accepted":
+                a["revised"] += 1
         elif st == "llm_truncated":
             a["trunc"] += 1
     return dict(agg)
@@ -102,8 +108,8 @@ def render(agg: Dict[str, Dict[str, Any]]) -> str:
         "# Per-Tier Regression Monitor",
         "",
         "| tier | reqs | avg total (s) | max total (s) | avg gen (s) | "
-        "avg tokens | cite invalid | faith unsupported | empty | trunc |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "avg tokens | cite invalid | flagged | incomplete checks | revised | empty | trunc |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for tier in ("simple", "standard", "complex", "unknown"):
         a = agg.get(tier)
@@ -117,12 +123,12 @@ def render(agg: Dict[str, Dict[str, Any]]) -> str:
             f"| {tier} | {a['reqs']} | {_mean(a['total_ms'])/1000:.1f} | "
             f"{_max(a['total_ms'])/1000:.0f} | {_mean(a['gen_ms'])/1000:.1f} | "
             f"{_mean(a['tokens'])} | {cite_rate} | {faith_rate} | "
-            f"{a['empty']} | {a['trunc']} |")
+            f"{a['review_failed']} | {a['revised']} | {a['empty']} | {a['trunc']} |")
     lines.append("")
     lines.append("## Guards")
-    lines.append("- 复杂问题详略：complex 档 avg tokens 若跌破 800，说明详略分级退化。")
+    lines.append("- 回答长度仅供排查。完整性需结合问题和证据判断。")
     lines.append("- 引用纪律：citation invalid / checks 比率升高说明证据绑定弱化。")
-    lines.append("- 幻觉出口：faith unsupported / checks 比率升高说明生成偏离检索上下文。")
+    lines.append("- flagged 包含错引、漏答和未获支持的断言。核验未完成的请求单独计数。")
     return "\n".join(lines)
 
 
