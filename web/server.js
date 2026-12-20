@@ -69,6 +69,7 @@
  */
 'use strict';
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const http = require('http');
 const https = require('https');
 const fs = require('fs');
@@ -76,7 +77,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
-const { reviewAnswer, visibleText, coveragePlan, coverageGuidance } = require('./answer-quality');
+const { isDegenerate, truncateDegenerate, reviewAnswer, visibleText, coveragePlan, coverageGuidance } = require('./answer-quality');
 const { preferredSource, evidenceNeeds, fillGaps, passage } = require('./evidence-plan');
 const { createAnswerCache, isFollowUpQuestion } = require('./similar-cache');
 const {
@@ -293,40 +294,6 @@ async function embedQuery(text, daemonUrl) {
     }
   } catch { /* daemon/embed unavailable -> degrade */ }
   return null;
-}
-
-// Detect degenerate / looping model output (heavy repetition). Used so we never
-// cache or display garbage answers.
-function isDegenerate(text) {
-  if (!text || text.length < 80) return false;
-  const sentences = text.split(/(?<=[。！？!?\n])/);
-  const seen = new Map();
-  for (const s of sentences) {
-    const key = s.replace(/\s+/g, '').slice(0, 40);
-    if (key.length < 6) continue;
-    const c = (seen.get(key) || 0) + 1;
-    if (c >= 3) return true;
-    seen.set(key, c);
-  }
-  return false;
-}
-
-// Cut a degenerate answer at the first repeated sentence so the user at least
-// sees a coherent prefix instead of endless repetition.
-function truncateDegenerate(text) {
-  if (!text || text.length < 80) return text;
-  const parts = text.split(/(?<=[。！？!?\n])/);
-  const seen = new Map();
-  let cut = -1;
-  for (let i = 0; i < parts.length; i++) {
-    const key = parts[i].replace(/\s+/g, '').slice(0, 40);
-    if (key.length < 6) continue;
-    const c = (seen.get(key) || 0) + 1;
-    if (c >= 2) { cut = i; break; }
-    seen.set(key, c);
-  }
-  if (cut <= 0) return text;
-  return parts.slice(0, cut).join('').trim();
 }
 
 // Store an answer and, in the background, attach the query embedding so the
@@ -1186,10 +1153,12 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
   // the system prompt so the constant block below stays a stable prefix for
   // the upstream's automatic prefix cache (see PREFIX-CACHE INVARIANT below).
   let intentGuidance = '';
-  if (intent === 'format') {
-    intentGuidance = '用户问的是格式/规范：给出确切的格式模板、长度限制与校验工具，并附最小可参考写法。';
+  if (intent === 'what' && opts.tier !== 'complex') {
+    intentGuidance = '直接说明定义和用途，引用原文。不主动添加配置模板、命令、长度要求或工具。';
+  } else if (intent === 'format') {
+    intentGuidance = '只回答原问要求的格式和约束，示例必须能在引用的正文中核实。';
   } else if (intent === 'howto') {
-    intentGuidance = '用户要操作步骤：给出分步编号步骤、前置条件与命令示例。';
+    intentGuidance = '按原问范围列出有证据的操作步骤和前置条件。原文没有的命令或参数不要补写。';
   } else if (intent === 'error') {
     intentGuidance = '用户遇到报错：按可能性排序根因与排查步骤，只描述可复现现象，不虚构报错码。';
   } else if (intent === 'example') {
@@ -1204,7 +1173,7 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
   if (opts.tier === 'complex') {
     tierGuidance = '先给结论。逐个回答原问中的子问题和约束，比较题可用表格。交代前置条件、适用版本和例外，缺资料的部分单独说明。';
   } else if (opts.tier === 'simple') {
-    tierGuidance = '这是简单/单点问题：按"详略分级"直接精炼作答，不要展开无关内容。';
+    tierGuidance = '这是单点问题，请用一小段直接作答，不要展开无关内容。';
   }
   
   const context = ctxCapped.map((r) => {
@@ -1265,6 +1234,11 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
   if (opts.lowCoverage) {
     guidance.push('本次检索到的资料相关度偏低：有依据的部分答全并标注依据；对无法确认的部分单独说明"根据当前资料无法确认 XXX"及还缺哪类信息，禁止猜测或补全。');
   }
+  if (ctxCapped.length) {
+    const available = ctxCapped.map(r => '[' + (r.cid || stableCid(r.raw)) + ']').join(' ');
+    guidance.push('每个结论后紧跟支持该结论的原文编号，只能从这里逐字复制，不能用文件名代替。' + available +
+      ' 如果没有直接依据，只说明具体缺失的信息，不得借用其他符号的值或引用。');
+  }
   if (guidance.length) {
     userContent += `\n\n（作答要求：${guidance.join(' ')}）`;
   }
@@ -1294,6 +1268,14 @@ function llmConfig() {
  * Stream LLM chat completions (OpenAI-compatible SSE).
  * Calls onDelta(text) for each content chunk; resolves on completion.
  */
+// Count upstream attempts including timeouts and retries. Keep concurrent
+// turns separate, including requests sharing the same model and question.
+const turnUsage = new AsyncLocalStorage();
+function countModelCall() {
+  const usage = turnUsage.getStore();
+  if (usage) usage.calls++;
+}
+
 function llmStream(messages, { onDelta, timeoutMs = LLM_STREAM_TIMEOUT_MS, maxTokens = LLM_MAX_TOKENS, firstTokenMs = 0, signal = null, frequencyPenalty } = {}) {
   return new Promise((resolve, reject) => {
     const { apiKey, baseUrl, model } = llmConfig();
@@ -1301,6 +1283,7 @@ function llmStream(messages, { onDelta, timeoutMs = LLM_STREAM_TIMEOUT_MS, maxTo
       reject(new Error('LLM not configured. Set LLM_API_KEY / LLM_BASE_URL / LLM_MODEL.'));
       return;
     }
+    countModelCall();
     const url = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const u = new URL(url);
     // stream_options.include_usage lets us observe DeepSeek's automatic prefix
@@ -1420,15 +1403,17 @@ function llmStream(messages, { onDelta, timeoutMs = LLM_STREAM_TIMEOUT_MS, maxTo
 // and as a final non-streaming fallback when the streaming answer path keeps
 // returning empty streams. Falls back to the input text on any failure so
 // search never breaks.
-async function llmComplete(messages, { timeoutMs = 60000, maxTokens = 300, signal = null, frequencyPenalty, requireComplete = false, onFinish } = {}) {
+async function llmComplete(messages, { timeoutMs = 60000, maxTokens = 300, signal = null, frequencyPenalty, requireComplete = false, onFinish, responseFormat } = {}) {
   const _t0 = Date.now();
   console.error(`[LCMPLDBG] start timeout=${timeoutMs} msgs=${messages.length}`);
   return new Promise((resolve) => {
     const { apiKey, baseUrl, model } = llmConfig();
     if (!apiKey || !baseUrl || !model) return resolve('');
+    countModelCall();
     const url = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
     const u = new URL(url);
     const payload = { model, messages, temperature: 0, frequency_penalty: frequencyPenalty ?? parseFloat(process.env.LLM_FREQUENCY_PENALTY || '1.5'), max_tokens: maxTokens, reasoning_effort: LLM_REASONING_EFFORT };
+    if (responseFormat && process.env.LLM_JSON_SCHEMA === 'true') payload.response_format = responseFormat;
     const protocol = u.protocol === 'https:' ? https : http;
     const req = protocol.request({
       hostname: u.hostname,
@@ -1490,7 +1475,7 @@ async function llmComplete(messages, { timeoutMs = 60000, maxTokens = 300, signa
 //     (~2s) and abort the dead stream.
 // This keeps a healthy request on pure streaming (no extra cost, no false
 // fallback) while rescuing the broken mode in ~grace+2s instead of ~27s.
-async function raceLlmOnce(messages, { onDelta, timeoutMs, firstTokenMs, maxTokens, frequencyPenalty, firstTokenGraceMs = 6000 } = {}) {
+async function raceLlmOnce(messages, { onDelta, timeoutMs, firstTokenMs, maxTokens, frequencyPenalty, deadline, firstTokenGraceMs = 6000 } = {}) {
   return new Promise((resolveRace) => {
     let streamText = '';
     let streamFirstToken = false;
@@ -1499,7 +1484,19 @@ async function raceLlmOnce(messages, { onDelta, timeoutMs, firstTokenMs, maxToke
     let completeController = null;
     let fallback;
     let completeReason;
-    const finish = (result) => { if (!done) { done = true; resolveRace(result); } };
+    const finish = (result) => {
+      if (done) return;
+      done = true;
+      deadline?.removeEventListener('abort', expire);
+      resolveRace(result);
+    };
+    function expire() {
+      finish({ text: streamText, via: 'stream', finishReason: 'budget' });
+      streamController.abort();
+      completeController?.abort();
+    }
+    if (deadline?.aborted) return expire();
+    deadline?.addEventListener('abort', expire, { once: true });
 
     const startComplete = () => {
       if (fallback || done) return fallback;
@@ -1751,7 +1748,7 @@ async function handleAsk(req, res) {
     received += c.length;
     if (received > 1e6) req.destroy();
   });
-  req.on('end', async () => {
+  req.on('end', () => turnUsage.run({ calls: 0 }, async () => {
     const traceId = newTraceId();
     const startedAt = Date.now();
     let qh = '';
@@ -1766,7 +1763,7 @@ async function handleAsk(req, res) {
       console.log(`[对话轮次] 总耗时 ${totalMs}ms | ${searchPart} | 状态: ${status} | 问题: ${String(question || '').slice(0, 40)}`);
       emitTrace({
         traceId, stage: 'http_total', durationMs: totalMs,
-        queryHash: qh, status, ...extra,
+        queryHash: qh, status, modelCalls: turnUsage.getStore().calls, ...extra,
       });
     };
     // Timing fields surfaced to the web UI via the SSE `done` event.
@@ -1774,6 +1771,7 @@ async function handleAsk(req, res) {
       totalMs: Date.now() - startedAt,
       searchMs: turnSearchMs,
       searchCalls: turnSearchCalls,
+      modelCalls: turnUsage.getStore().calls,
     });
     try {
       // Buffer.concat + single decode preserves multi-byte UTF-8 characters
@@ -2409,6 +2407,10 @@ async function handleAsk(req, res) {
       sendSSE(res, 'phase', { step: 'llm', text: '正在生成回答…', progress: 60, model });
       
       const llmStart = Date.now();
+      // A socket timeout measures inactivity. A continuous stream can
+      // otherwise outlive the budget and start another full continuation.
+      const deadline = AbortSignal.timeout(LLM_TOTAL_BUDGET_MS);
+      const remainingMs = () => Math.max(0, LLM_TOTAL_BUDGET_MS - (Date.now() - llmStart));
       let tokenCount = 0;
       let fullAnswer = '';
       let truncated = false;
@@ -2445,7 +2447,7 @@ async function handleAsk(req, res) {
         // Attempt 1 uses the tier-scaled budget (wider evidence for complex).
         const retryCtxCaps = [12000, 6000];
         for (let attempt = 1; attempt <= 3; attempt++) {
-          const remainingBudget = LLM_TOTAL_BUDGET_MS - (Date.now() - llmStart);
+          const remainingBudget = remainingMs();
           if (remainingBudget <= 0) break;
           let chars = 0;
           let lastCtxChars = 0;
@@ -2468,6 +2470,7 @@ async function handleAsk(req, res) {
               });
             }
             const streamResult = await raceLlmOnce(messages, {
+              deadline,
               onDelta: (text) => {
                 if (firstTokenAt === null) {
                   firstTokenAt = Date.now();
@@ -2499,6 +2502,7 @@ async function handleAsk(req, res) {
             // emptiness (the multi-call storm that made complex questions take 130s).
             let currentResult = { finishReason: streamResult.finishReason, usage: streamResult.usage };
             while (streamResult.via === 'stream' && currentResult.finishReason === 'length' && continuationAttempts < MAX_CONTINUATIONS && fullAnswer.length > 0) {
+              if (deadline.aborted || !remainingMs()) break;
               continuationAttempts++;
               emitTrace({
                 traceId, stage: 'llm_truncated', durationMs: Date.now() - llmStart,
@@ -2518,15 +2522,23 @@ async function handleAsk(req, res) {
                 { role: 'user', content: '请从上次中断的地方继续，保持内容的连贯性和完整性。直接从中断处续写正文，不要写"现在撰写""以下是完整答复""接上次未完成部分"等任何前缀或说明。' }
               ];
               currentResult = await llmStream(continuationMessages, {
+                signal: deadline,
                 onDelta: (text) => {
                   chars += text.length;
                   tokenCount++;
                   fullAnswer += text;
                   sendSSE(res, 'delta', { text });
                 },
-                timeoutMs: Math.min(LLM_STREAM_TIMEOUT_MS, remainingBudget),
+                timeoutMs: Math.min(LLM_STREAM_TIMEOUT_MS, Math.max(1, remainingMs())),
                 firstTokenMs: 0,
                 maxTokens: attemptCaps[attempt - 1],
+              }).catch(() => {
+                // The user already saw part of this answer. A failed
+                // continuation must not erase it or mark it as complete.
+                const reason = deadline.aborted ? 'budget' : 'interrupted';
+                emitTrace({ traceId, stage: 'llm_continuation', durationMs: Date.now() - llmStart,
+                  queryHash: qh, status: reason, continuation: continuationAttempts });
+                return { finishReason: reason };
               });
             }
             truncated = !!currentResult.finishReason && currentResult.finishReason !== 'stop';
@@ -2612,7 +2624,8 @@ async function handleAsk(req, res) {
         const fbStart = Date.now();
         const fbText = await llmComplete(fbMessages, {
           onFinish: reason => { truncated = !!reason && reason !== 'stop'; },
-          timeoutMs: Math.min(60000, LLM_TOTAL_BUDGET_MS - (Date.now() - llmStart)),
+          signal: deadline,
+          timeoutMs: Math.min(60000, Math.max(1, remainingMs())),
           maxTokens: LLM_RETRY_MAX_TOKENS,
         });
         if (fbText) {
@@ -2662,9 +2675,10 @@ async function handleAsk(req, res) {
           const retryMessages = reduced.evidence.length ? reduced : firstPrompt;
           retryEvidence = retryMessages.evidence;
           const retried = await raceLlmOnce(retryMessages, {
+            deadline,
             frequencyPenalty: 2,
             onDelta: (t) => { retryText += t; },
-            timeoutMs: LLM_STREAM_TIMEOUT_MS,
+            timeoutMs: Math.min(LLM_STREAM_TIMEOUT_MS, Math.max(1, remainingMs())),
             maxTokens: LLM_MAX_TOKENS,
           });
           if (retried.finishReason !== 'stop') retryText = '';
@@ -2761,7 +2775,7 @@ async function handleAsk(req, res) {
       }
       finishTotal('error', { error: e.message });
     }
-  });
+  }));
 }
 
 async function handleStatus(req, res) {
