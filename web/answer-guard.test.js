@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { inspect } = require('./answer-quality');
-const { guardAnswer, formatIssues, extract, holdAnswer } = require('./answer-guard');
+const { guardAnswer, formatIssues, extract, holdAnswer, verifiedLead } = require('./answer-guard');
 
 const doc = (i, repo, content) => ({ cid: 'c0000000' + i, source: 'tianocore-docs',
   file: 'edk2-' + repo + '/pcd.md', content });
@@ -112,4 +112,98 @@ test('a failed exit is not evidence about a successful transfer', () => {
   assert.equal(guard(q, text, ev).status, 'blocked');
   ev[0].content = 'After successfully calling ExitBootServices() , all boot services in the system are terminated.';
   assert.match(guard(q, text, ev).answer, /全部 Boot Services 终止/);
+});
+
+test('early text requires a current verified condition, never a guessed value or config row', () => {
+  const q = 'Can a binary-only INF use [FixedPcd]?';
+  assert.match(verifiedLead(q, docs), /must not contain.*\[c00000001\]$/);
+  assert.equal(verifiedLead(q, docs.map(d => ({ ...d, prevTurn: true }))), '');
+  assert.equal(verifiedLead(q + ' Default value of PcdUnknown?', docs), '');
+  assert.equal(verifiedLead('Show a PCD syntax example in an INF', docs), '');
+  assert.equal(verifiedLead('How do I use ASSERT?', []), '');
+});
+
+test('debug checks require the right guide and a full clause, not a coincidental keyword', () => {
+  const d = { ...doc(6, '', 'If MDEPKG_NDEBUG is defined when a UEFI Driver is built,\n' +
+    'then all the DebugLib macros used by a UEFI Driver are removed.'),
+    file: 'guide/3141_configuring_debuglib_with_edk_ii.md' };
+  const q = 'DEBUG 输出如何排查？';
+  assert.match(verifiedLead(q, [d]), /MDEPKG_NDEBUG.*\[c00000006\]$/);
+  assert.equal(verifiedLead(q, [{ ...d, source: 'edk2-prs' }]), '');
+  assert.equal(verifiedLead(q, [{ ...d, content: d.content.replace('are removed', 'are not removed') }]), '');
+  assert.equal(verifiedLead(q, [{ ...d, content: 'Section: ' + d.content.replace('\n', ' ') }]), '');
+});
+
+test('independent API summaries survive interception with their own citations', () => {
+  const api = (cid, name, fact) => ({ cid, file: '07_Services_Boot_Services.rst',
+    source: 'uefi-specs', content: '### EFI_BOOT_SERVICES.' + name + '()\n**Summary**\n' + fact });
+  const ev = [
+    api('c12345678', 'LocateProtocol', 'Returns the first protocol instance that matches the given protocol.'),
+    api('c23456789', 'LocateHandleBuffer', 'Returns an array of handles that support the requested protocol in a buffer allocated from pool.'),
+  ];
+  const q = 'LocateProtocol、LocateHandleBuffer 和 OpenProtocol 怎么选？';
+  const safe = guard(q, 'EFI_INVALID_PARAMETER 0x1234', ev, 'flagged');
+  assert.match(safe.answer, /第一个.*\[c12345678\]/);
+  assert.match(safe.answer, /句柄数组.*\[c23456789\]/);
+  assert.ok(safe.answer.startsWith(verifiedLead(q, ev)));
+  assert.doesNotMatch(safe.answer, /0x1234|EFI_INVALID_PARAMETER/);
+  assert.equal(verifiedLead(q, ev.map(d => ({ ...d, prevTurn: true }))), '');
+});
+
+test('a table listing several APIs does not satisfy each individual summary', async () => {
+  const { evidenceNeeds, fillGaps } = require('./evidence-plan');
+  const needs = evidenceNeeds('LocateProtocol or LocateHandleBuffer?');
+  const table = { file: 'table.rst', section: 'Table', source: 'uefi-specs',
+    content: 'LocateProtocol LocateHandleBuffer', _pid: 100 };
+  const result = await fillGaps([table], [], needs, async n => [{
+    ...table, _pid: n.label === 'LocateProtocol' ? 1 : 2,
+    section: 'EFI_BOOT_SERVICES.' + n.label + '()', content: '**Summary**\nSupported.'
+  }]);
+  assert.equal(result.calls, 2);
+  assert.equal(result.reserved, 2);
+  assert.deepEqual(result.missing, []);
+  assert.equal(result.results.at(-1), table);
+});
+
+test('open mode constants ending in PROTOCOL are still sensitive', () => {
+  for (const name of ['GET_PROTOCOL', 'TEST_PROTOCOL']) {
+    const result = guard('OpenProtocol 的 Attributes？',
+      'EFI_OPEN_PROTOCOL_' + name + ' [c00000001]', docs, 'flagged');
+    assert.equal(result.status, 'blocked');
+    assert.ok(result.reasons.includes('unverified_value'));
+  }
+});
+
+test('a dynamic initial value is distinct from the value at execution', () => {
+  const q = '动态 PCD 和固定 PCD 怎么选？';
+  const init = doc(8, 'ModuleWriteGuide', 'Dynamic type PCDs must be configured in the DSC file ' +
+    'to set the dynamic type and the initial value for the whole platform.');
+  assert.match(extract(q, [init]), /平台初值仍需在 DSC.*\[c00000008\]/);
+  assert.equal(extract(q, [{ ...init, prevTurn: true }]), '');
+});
+
+test('truncated high-risk prose cannot displace an evidence-only lead', () => {
+  const q = '动态 PCD 和固定 PCD 有什么区别？';
+  const ev = [{ ...doc(9, 'ModuleWriteGuide', 'The value is fixed in the final generated FD image during build time. ' +
+    'Values are produced and consumed by drivers during execution.'), section: 'Dynamic PCD' }];
+  for (const status of ['incomplete', 'unavailable']) {
+    const result = guard(q, 'Dangerous unverified table', ev, status);
+    assert.equal(result.status, 'guarded');
+    assert.ok(result.answer.startsWith(verifiedLead(q, ev)));
+    assert.doesNotMatch(result.answer, /Dangerous/);
+  }
+  assert.equal(guard(q, 'partial', [], 'incomplete').status, 'blocked');
+});
+
+test('available memory does not license a claim about all memory', () => {
+  const q = 'ExitBootServices() 之后会发生什么？';
+  const ev = [{ cid: 'c11111111', source: 'uefi-specs',
+    content: 'After successfully calling ExitBootServices() , all boot services in the system are terminated.' }];
+  assert.equal(guard(q, 'Reclaim all memory marked as EfiBootServicesData. [c11111111]', ev), null);
+  for (const status of ['flagged', 'checked']) {
+    const result = guard(q, '可以使用所有内存 [c11111111]', ev, status);
+    assert.equal(result.status, 'guarded');
+    assert.doesNotMatch(result.answer, /所有内存/);
+    assert.ok(result.answer.startsWith(verifiedLead(q, ev)));
+  }
 });

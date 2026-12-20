@@ -110,6 +110,12 @@ function extract(q, evidence) {
       /produced and consumed by drivers during execution/i.test(d.content));
     if (dynamic) add(say('静态 PCD 在构建时固定到最终 FD 镜像中。动态 PCD 可以由驱动在执行时产生和使用。',
       'Static PCDs are fixed in the final FD image at build time. Dynamic values may be produced and consumed during execution.'), dynamic);
+    const init = docs.find(d => /ModuleWriteGuide\//i.test(d.file) &&
+      /Dynamic type PCDs must be configured in the DSC file to set the dynamic type and the initial value for the whole platform/.test(d.content.replace(/\s+/g, ' ')));
+    if (init) add(say('要区分平台初值和执行时取值。动态 PCD 的类型和平台初值仍需在 DSC 文件中配置。',
+      'Distinguish the platform initial value from the value at execution. Configure the dynamic type and platform initial value in the DSC file.'), init);
+    if (dynamic && /user configurable from setup/.test(dynamic.content)) add(say('动态值也可以由用户在设置界面配置。',
+      'A dynamic value may also be user-configurable from setup.'), dynamic);
   }
   if (fixed.test(q) || binary.test(q)) {
     if (rule) add(say('纯二进制模块的 INF 禁止使用 [FixedPcd]。', 'A binary-only module INF must not contain [FixedPcd].'), rule);
@@ -186,8 +192,75 @@ function valueGap(question, answer, evidence) {
 function referenceLines(question, evidence) {
   const parts = [];
   const current = evidence.filter(d => !d.prevTurn && d.content && /^c[\da-f]{6,12}$/i.test(d.cid));
+  // Require the complete supporting clause in a single current passage.
+  // Do not combine terms across documents or copy text from the draft.
+  const cn = /[\u3400-\u9fff]/.test(question);
+  const boot = d => d.source === 'uefi-specs' && /Boot_Services\.rst$/i.test(d.file);
+  const debugGuide = d => d.source === 'tianocore-docs' &&
+    /(?:configuring_debuglib_with_edk_ii|debugging_a_module)\.md$/i.test(d.file);
+  function fact(source, clauses, zh, en) {
+    const doc = current.find(d => {
+      if (!source(d)) return false;
+      const body = d.content.replace(/^Section:.*$/gm, '').replace(/[\x60*]/g, '').replace(/\s+/g, ' ');
+      return clauses.every(s => body.includes(s));
+    });
+    if (doc) parts.push((cn ? zh : en) + ' [' + doc.cid + ']');
+  }
+  if (/\bLocateProtocol\b/i.test(question)) {
+    fact(boot, ['EFI_BOOT_SERVICES.LocateProtocol()', 'Returns the first protocol instance that matches the given protocol.'],
+      '只需要第一个匹配的接口实例时，用 LocateProtocol()。', 'Use LocateProtocol() for the first matching protocol instance.');
+  }
+  if (/\bLocateHandleBuffer\b/i.test(question)) {
+    fact(boot, ['EFI_BOOT_SERVICES.LocateHandleBuffer()', 'Returns an array of handles that support the requested protocol in a buffer allocated from pool.'],
+      '要枚举支持该协议的句柄，用 LocateHandleBuffer()。返回的是池内存中的句柄数组。',
+      'LocateHandleBuffer() enumerates matching handles in a pool-allocated array.');
+  }
+  if (/\bOpenProtocol\b/i.test(question)) {
+    fact(boot, ['EFI_BOOT_SERVICES.OpenProtocol()', 'Queries a handle to determine if it supports a specified protocol.',
+      'it opens the protocol on behalf of the calling agent'],
+      '已有目标句柄时，OpenProtocol() 检查协议支持情况，并代表调用者打开受支持的协议。',
+      'For a known handle, OpenProtocol() checks support and opens the supported protocol for the calling agent.');
+    const beforeModes = parts.length;
+    fact(boot, ['GET_PROTOCOL Used by a driver to get a protocol interface from a handle.',
+      'TEST_PROTOCOL Used by a driver to test for the existence of a protocol interface on a handle.'],
+      '只检测是否存在用 TEST_PROTOCOL。需要取接口用 GET_PROTOCOL。',
+      'Use TEST_PROTOCOL to check presence and GET_PROTOCOL to obtain the interface.');
+    const driverGuide = d => d.source === 'tianocore-docs' && /UefiDriverWritersGuide\//i.test(d.file);
+    if (parts.length === beforeModes) {
+      fact(driverGuide, ['tests for the presence of the PCI I/O Protocol using the EFI_OPEN_PROTOCOL_TEST_PROTOCOL attribute.',
+        'a protocol interface is not returned when this open mode is used.'],
+        '驱动指南用 EFI_OPEN_PROTOCOL_TEST_PROTOCOL 检测 PCI I/O 协议是否存在。这种模式不返回接口。',
+        'The guide tests for PCI I/O with EFI_OPEN_PROTOCOL_TEST_PROTOCOL. This mode returns no interface.');
+      fact(driverGuide, ['retrieves the PCI I/O Protocol using the EFI_OPEN_PROTOCOL_GET_PROTOCOL attribute.'],
+        '同一示例需要获取 PCI I/O 接口时使用 EFI_OPEN_PROTOCOL_GET_PROTOCOL。',
+        'The companion example retrieves PCI I/O with EFI_OPEN_PROTOCOL_GET_PROTOCOL.');
+    }
+    fact(driverGuide,
+      ['EFI_OPEN_PROTOCOL_BY_DRIVER Retrieves a protocol interface from a handle',
+        'not allowed to be used by more than one UEFI Driver.'],
+      '驱动需要使用不允许多个驱动共享的接口时，考虑 EFI_OPEN_PROTOCOL_BY_DRIVER。',
+      'Consider EFI_OPEN_PROTOCOL_BY_DRIVER for a protocol that cannot be shared between drivers.');
+  }
+  if (/\b(?:DEBUG|ASSERT)\b/i.test(question)) {
+    fact(debugGuide, ['If MDEPKG_NDEBUG is defined when a UEFI Driver is built, then all the DebugLib macros used by a UEFI Driver are removed.'],
+      '先检查编译选项。构建 UEFI 驱动时若定义了 MDEPKG_NDEBUG，DebugLib 宏会被移除。',
+      'Check build options first. Defining MDEPKG_NDEBUG removes DebugLib macros from the UEFI driver.');
+    fact(debugGuide, ['BaseDebugLibNull is an implementation of the DebugLib with empty worker functions.'],
+      '检查链接的 DebugLib 实例。BaseDebugLibNull 的工作函数为空，不能用来输出日志。',
+      'Check the linked DebugLib instance. BaseDebugLibNull has empty worker functions.');
+    fact(debugGuide, ['BaseDebugLibStdErr is the recommended library instance', 'Use the platform setup to configure the Standard Error.'],
+      '如果使用 BaseDebugLibStdErr，请在平台设置中检查标准错误输出设备。',
+      'For BaseDebugLibStdErr check the standard error device in platform setup.');
+    fact(debugGuide, ['PcdDebugPropertyMask and PcdDebugPrintErrorLevel.', 'enable/disable print/assert abilities',
+      'control if the error information should be printed or filtered.'],
+      '用 PcdDebugPropertyMask 控制打印和断言开关，再检查 PcdDebugPrintErrorLevel 是否过滤了目标消息级别。',
+      'Check the print and assertion switches in PcdDebugPropertyMask and the message filter in PcdDebugPrintErrorLevel.');
+    fact(debugGuide, ['ASSERT() macro if the assert condition evaluates to FALSE.', 'causes a CPU breakpoint to be generated',
+      'causes the CPU to enter an infinite loop'],
+      '除了打印，还可在断言失败时触发 CPU 断点供调试器检查，或让 CPU 停在死循环中。',
+      'Beyond logging, a failed assertion can trigger a CPU breakpoint for a debugger or stop execution in a dead loop.');
+  }
   if (/\bExitBootServices\b/i.test(question)) {
-    const cn = /[\u3400-\u9fff]/.test(question);
     const end = current.find(d => d.source === 'uefi-specs' &&
       /after successfully calling ExitBootServices\(\)\s*, all boot services in the system are terminated/i.test(d.content.replace(/\s+/g, ' ')));
     if (end) parts.push((cn ? '成功调用 ExitBootServices() 后，全部 Boot Services 终止。' :
@@ -196,6 +269,16 @@ function referenceLines(question, evidence) {
       /runtime services are available during boot and after ExitBootServices\(\)/i.test(d.content.replace(/\s+/g, ' ')));
     if (rt) parts.push((cn ? 'Runtime Services 在启动期间和退出启动服务后均可用。' :
       'Runtime services remain available during boot and after ExitBootServices().') + ' [' + rt.cid + ']');
+    const exit = d => boot(d) && /ExitBootServices/i.test(d.section || '');
+    fact(exit, ['On success, the UEFI OS loader owns all available memory in the system.',
+      'EfiBootServicesCode and EfiBootServicesData as available free memory.',
+      'No further calls to boot service functions or EFI device-handle-based protocols may be used, and the boot services watchdog timer is disabled.'],
+      '退出成功后，OS 加载器接管可用内存，可回收 EfiBootServicesCode 和 EfiBootServicesData。此后不能再调用启动服务或基于设备句柄的 EFI 协议，启动服务看门狗停用。',
+      'On success the OS loader owns available memory and can reclaim EfiBootServicesCode and EfiBootServicesData. Boot services and EFI device-handle protocols can no longer be called. The boot services watchdog is disabled.');
+    fact(exit, ['On success, several fields of the EFI System Table should be set to NULL.',
+      'ConIn, ConsoleOutHandle, ConOut, StandardErrorHandle, StdErr', 'CRC for the EFI System Table must be recomputed.'],
+      '系统表中的 ConIn、ConOut、StdErr 等字段应置空，修改后必须重新计算系统表 CRC。',
+      'System table fields including ConIn, ConOut and StdErr should be nulled and the system table CRC must be recomputed.');
   }
   const names = new Set(question.match(/\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b/g) || []);
   for (const name of [...names].slice(0, 5)) {
@@ -223,10 +306,22 @@ function referenceLines(question, evidence) {
   return parts.join('\n\n');
 }
 
+// A first paragraph is safe to stream only if independently reconstructed
+// from the current prompt. No generated tokens, raw configuration or values.
+function verifiedLead(question, evidence) {
+  if (!holdAnswer(question) || /默认值|取值|返回值|编号|token number|default value/i.test(question) || /\bPcd[A-Z_]\w*/.test(question)) return '';
+  const text = pcd.test(question) ? extract(question, evidence) : referenceLines(question, evidence);
+  const lead = text.split('\n\n')[0];
+  return /[。.]\s*\[c[a-f0-9]{6,12}\]$/i.test(lead) && !/0x[\da-f]+|\x60|#define/i.test(lead) ? lead : '';
+}
+
 function guardAnswer(question, review, evidence) {
   const { answer, local, status } = review;
   const risk = new Set();
   const syntax = syntaxRequest(question);
+  if (holdAnswer(question) && (status === 'incomplete' || status === 'unavailable')) {
+    risk.add('incomplete_review');
+  }
   if (valueGap(question, answer, evidence)) risk.add('unverified_declaration');
   if (syntax || (pcd.test(answer) && /\[(?:Pcd\w*|FixedPcd|FeaturePcd|PatchPcd)\b/i.test(answer))) {
     for (const issue of formatIssues(answer, evidence)) risk.add(issue);
@@ -241,9 +336,18 @@ function guardAnswer(question, review, evidence) {
   if (syntax && /\b(?:Pcds\w+|FixedPcd|FeaturePcd|PatchPcd)\b/i.test(answer) &&
       !references(evidence).some(d => local.used.includes(d.cid.toLowerCase()) &&
         /(?:Inf|Dec|Dsc)Specification\/|ModuleWriteGuide\//i.test(d.file))) risk.add('missing_spec');
-  const concrete = (answer.match(literal) || []).some(v => !/_(?:PROTOCOL|GUID|TABLE|TYPE)$/i.test(v)) || /(?:默认值|编号|返回值|default value|returns?)\s*(?:是|为|is|=|:|：)?\s*(?:\d+|true|false)/i.test(answer);
+  // EFI_OPEN_PROTOCOL_{GET,TEST}_PROTOCOL are attributes, not interface types.
+  const concrete = (answer.match(literal) || []).some(v =>
+    /^EFI_OPEN_PROTOCOL_/i.test(v) || !/_(?:PROTOCOL|GUID|TABLE|TYPE)$/i.test(v)) || /(?:默认值|编号|返回值|default value|returns?)\s*(?:是|为|is|=|:|：)?\s*(?:\d+|true|false)/i.test(answer);
   if (concrete && (local.invalid.length || local.mismatches.some(s => /0x|EFI_|RETURN_|配对|具体值/i.test(s)) ||
       (holdAnswer(question) && (status !== 'checked' || !local.used.length)))) risk.add('unverified_value');
+  // A flagged draft must not displace a verified paragraph with an
+  // unsupported generalization, even when it has no numeric literals.
+  if (status === 'flagged' && verifiedLead(question, evidence)) risk.add('unverified_condition');
+  if (/\bExitBootServices\b/i.test(question) &&
+      /(?:使用|回收|接管)(?:全部|所有)内存(?:[。；，、！\s]|$)|\b(?:use|reclaim|own)\s+all\s+(?:system\s+)?memory\b(?=\s*(?:[.,;!\[]|$))/i.test(answer)) {
+    risk.add('memory_scope');
+  }
   if (!risk.size) return null;
   const safe = risk.has('unverified_declaration') || /默认值|token\s*号|token number|default value/i.test(question)
     ? '' : pcd.test(question) ? extract(question, evidence) : referenceLines(question, evidence);
@@ -255,7 +359,7 @@ function guardAnswer(question, review, evidence) {
     : (cn ? '当前证据无法核实所问的具体取值或适用条件。请补充对应版本的声明或规范原文。' :
       'The requested value or conditions could not be verified. Please provide the applicable declaration or specification.');
   return { status: hasEvidence ? 'guarded' : 'blocked', reasons: [...risk],
-    answer: notice + (hasEvidence ? '\n\n' + safe : '') };
+    answer: hasEvidence ? safe + '\n\n' + notice : notice };
 }
 
-module.exports = { syntaxRequest, holdAnswer, formatIssues, extract, guardAnswer };
+module.exports = { verifiedLead, syntaxRequest, holdAnswer, formatIssues, extract, guardAnswer };

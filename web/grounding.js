@@ -144,6 +144,8 @@ function taskGuidance(question, evidence) {
     ...tasks.map(({ part, targets }, i) => (i + 1) + '. ' + part +
       (targets.length ? ' — ' + targets.map(t => t.term + ' ' +
         (t.ids.length ? t.ids.map(id => '[' + id + ']').join(' ') : '未见原词，请明确证据缺口')).join('，') : '')),
+    ...(/\bcommits?\b/i.test(question) && /拆|划分|split|partition/i.test(question)
+      ? ['先核实资料有没有统一的提交数量。若仅提到拆分 major changes，明确限定为大型改动，不要对单项修复也要求拆分。再说明每个提交的逻辑边界与验证条件。'] : []),
     '不要照抄题干。每个短段落只写一个要点，句末立即给出该要点的原文编号，不能把编号堆在末尾。每个比较对象分别写明用途、差异或限制。缺依据时，点名缺失的对象和信息，继续回答其他有依据的部分。不要用相近接口代替。不要重复问题或编造命令、代码和默认值。',
   ].join('\n');
 }

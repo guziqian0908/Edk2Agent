@@ -79,7 +79,7 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { isDegenerate, truncateDegenerate, reviewAnswer, visibleText, coveragePlan, coverageGuidance } = require('./answer-quality');
 const { preferredSource, evidenceNeeds, fillGaps, passage, selectEvidence } = require('./evidence-plan');
-const { holdAnswer, syntaxRequest, guardAnswer } = require('./answer-guard');
+const { holdAnswer, syntaxRequest, guardAnswer, verifiedLead } = require('./answer-guard');
 const { inspect } = require('./answer-quality');
 const { lookup, missingSubject, submissionGap, taskGuidance, listMembers } = require('./grounding');
 const { createAnswerCache, isFollowUpQuestion } = require('./similar-cache');
@@ -1491,6 +1491,7 @@ async function raceLlmOnce(messages, { onDelta, timeoutMs, firstTokenMs, maxToke
   return new Promise((resolveRace) => {
     let streamText = '';
     let streamFirstToken = false;
+    let inspectedLength = 0;
     const streamController = new AbortController();
     let done = false;
     let completeController = null;
@@ -1546,6 +1547,16 @@ async function raceLlmOnce(messages, { onDelta, timeoutMs, firstTokenMs, maxToke
         }
         streamText += t;
         onDelta(t);
+        // Check complete lines only. Leave the shared time budget available
+        // for the existing single recovery attempt instead of feeding a loop.
+        if (t.includes('\n') && streamText.length - inspectedLength >= 256) {
+          inspectedLength = streamText.length;
+          const complete = streamText.slice(0, streamText.lastIndexOf('\n') + 1);
+          if (isDegenerate(complete)) {
+            finish({ text: streamText, via: 'stream', finishReason: 'repetition' });
+            streamController.abort();
+          }
+        }
       },
       timeoutMs, firstTokenMs, maxTokens, signal: streamController.signal, frequencyPenalty,
     }).then((r) => {
@@ -1943,10 +1954,16 @@ async function handleAsk(req, res) {
       });
       let fromCache = false;
       let evidence = [];
+      let lead = '';
       let displayOrder = [];
       // Background ranking can change display order, never membership or
       // content. A retry with a smaller prompt replaces the whole snapshot.
       const publishEvidence = (snapshot) => {
+        // A narrower retry must not leave a stale lead on screen.
+        if (lead && verifiedLead(question, snapshot) !== lead) {
+          sendSSE(res, 'answer_revision', { answer: '' });
+          lead = '';
+        }
         const ranks = new Map(displayOrder.map((cid, i) => [cid, i]));
         evidence = snapshot.slice().sort((a, b) =>
           (ranks.get(a.cid) ?? Infinity) - (ranks.get(b.cid) ?? Infinity));
@@ -2223,7 +2240,7 @@ async function handleAsk(req, res) {
           let fallbackCalls = 0;
           const filled = await fillGaps(results, recallPool, needs, async need => {
             const params = new URLSearchParams({
-              query: need.q, source: need.source, top_k: '6', dedup: 'false',
+              query: need.q, source: need.source, top_k: need.summary && /^OpenProtocol$/i.test(need.label) ? '24' : '6', dedup: 'false',
             });
             const response = await httpJson(url + '/search?' + params, {
               timeoutMs: 12000, headers: { 'X-Trace-Id': traceId },
@@ -2239,7 +2256,7 @@ async function handleAsk(req, res) {
               timeoutMs: 12000, headers: { 'X-Trace-Id': traceId },
             });
             return broad.body?.results || [];
-          });
+          }, needs.some(n => n.summary) ? 3 : 2);
           results = filled.results;
           reserved = filled.reserved;
           turnSearchCalls += filled.calls + fallbackCalls;
@@ -2249,7 +2266,8 @@ async function handleAsk(req, res) {
             calls: filled.calls, fallbackCalls, reserved });
         }
 
-        if (syntaxRequest(question)) {
+        const compareDynamic = /\bPCDs?\b/i.test(question) && /动态|dynamic/i.test(question);
+        if (syntaxRequest(question) || compareDynamic) {
           const started = Date.now();
           turnSearchCalls++;
           try {
@@ -2258,10 +2276,15 @@ async function handleAsk(req, res) {
             });
             const refs = response.body?.results;
             if (Array.isArray(refs) && refs.length) {
-              const pinned = refs.slice(0, 8);
+              const pinned = compareDynamic
+                ? refs.filter(r => /Dynamic PCD|Fixed PCD/i.test(r.section || '')).slice(0, 3)
+                : [];
+              if (syntaxRequest(question)) {
+                pinned.push(...refs.filter(r => !pinned.includes(r)).slice(0, 8 - pinned.length));
+              }
               const keys = new Set(pinned.map(chunkKey));
               results = [...pinned, ...results.filter(r => !keys.has(chunkKey(r)))];
-              reserved = pinned.length;
+              reserved = Math.max(reserved, pinned.length);
             }
           } catch {
             // Older daemons have ordinary search only. The guard still runs.
@@ -2508,6 +2531,10 @@ async function handleAsk(req, res) {
             const messages = attempt === 1 ? firstPrompt : promptFor(retryCtxCaps[attempt - 2]);
             if (!messages.evidence.length) break;
             publishEvidence(messages.evidence);
+            if (attempt === 1 && held && standalone) {
+              lead = verifiedLead(question, evidence);
+              if (lead) sendSSE(res, 'delta', { text: lead, verified: true });
+            }
             lastCtxChars = messages.ctxChars;
             const inputChars = messages.reduce(
               (sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
@@ -2777,8 +2804,15 @@ async function handleAsk(req, res) {
         tokenCount = Math.max(tokenCount, Math.ceil(fullAnswer.length / 4));
         if (!held) sendSSE(res, 'answer_revision', { answer: fullAnswer });
       }
-      if (held) sendSSE(res, 'delta', { text: fullAnswer });
+      if (held) {
+        if (lead && !fullAnswer.startsWith(lead)) {
+          sendSSE(res, 'answer_revision', { answer: fullAnswer });
+        } else if (lead !== fullAnswer) {
+          sendSSE(res, 'delta', { text: fullAnswer.slice(lead.length) });
+        }
+      }
       const quality = { status, revision, checks, cited: cit.used.length,
+        ...(lead ? { verifiedLead: true, leadRetained: fullAnswer.startsWith(lead) } : {}),
         ...(guard ? { reasons: guard.reasons } : {}),
         counts: Object.fromEntries(Object.entries(issues).map(([key, list]) => [key, list.length])) };
       emitTrace({ traceId, stage: 'faithfulness_check', durationMs: Date.now() - reviewStart,
