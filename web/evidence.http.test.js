@@ -26,6 +26,7 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
         const params = Object.fromEntries(url.searchParams);
         calls.push(params);
         const retry = params.top_k === '6';
+        if (retry && params.source && params.query === 'ReadFlag') return json({ results: [] });
         const name = retry ? params.query : 'OpenProtocol';
         return json({ results: [{
           _pid: retry ? 122 : 121, title: 'Services', file: name + '.rst',
@@ -268,6 +269,15 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.match(empty('delta')[0].text, /未找到可引用/);
   assert.equal(prompt, lastPrompt);
 
+  mode = 'normal';
+  const previousPrompt = prompt;
+  const absent = await ask({ question: 'PcdNoSuchSetting 的默认值是多少？', fresh: true });
+  assert.equal(absent('done')[0].quality.reason, 'absent_subject');
+  assert.match(absent('delta')[0].text, /PcdNoSuchSetting.*无法确认/);
+  assert.equal(prompt, previousPrompt);
+  assert.equal(absent('answer_revision').length, 0);
+  assert.equal(answerCache.getExact('PcdNoSuchSetting 的默认值是多少？', 'local-test'), null);
+
   mode = 'coverage';
   process.env.FOCUS_TOPIC_ROUTING = 'true';
   const multi = 'UEFI 规范中 OpenProtocol 与 LocateHandleBuffer 有哪些区别？';
@@ -292,4 +302,11 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.ok(reused('results').at(-1).from_cache);
   assert.match(prompt, /OpenProtocol reference text/);
   assert.match(prompt, /LocateHandleBuffer reference text/);
+
+  const mixed = await ask({ question: 'OpenProtocol 与 ReadFlag 有何区别？各自返回什么？', fresh: true });
+  assert.ok(calls.some(c => c.top_k === '6' && !c.source && c.query === 'ReadFlag'));
+  assert.match(prompt, /ReadFlag reference text/);
+  assert.match(prompt, /2\. 各自返回什么/);
+  assert.ok(mixed('delta').length);
+  assert.notEqual(mixed('done')[0].quality.status, 'no_evidence');
 });

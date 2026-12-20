@@ -170,7 +170,7 @@ const FOCUS_TOPICS = [
     sources: ['tianocore-wiki'],
     // "sign"/"patch" must not fire on SIGNAL / Patchable — those pulled the
     // wiki commit pages into spec and PCD questions and crowded the window.
-    re: /commit|贡献|contribution|\bpatch\b|uncrustify|\bci\b|review|签名|signed-off|sign-off|\bsign\b|\bpr\b|拆分|partition|格式化/i,
+    re: /commit|贡献|(?:提交|发送|投递).{0,12}补丁|contribution|\bpatch\b|uncrustify|\bci\b|review|签名|signed-off|sign-off|\bsign\b|\bpr\b|拆分|partition|格式化/i,
     queries: [
       'Commit Message Format Commit Signature Format commit partitioning contribution guide',
       'commit message format Pkg-Module Brief single line summary Signed-off-by Reviewed-by signatures length',

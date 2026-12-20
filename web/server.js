@@ -78,7 +78,8 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { isDegenerate, truncateDegenerate, reviewAnswer, visibleText, coveragePlan, coverageGuidance } = require('./answer-quality');
-const { preferredSource, evidenceNeeds, fillGaps, passage } = require('./evidence-plan');
+const { preferredSource, evidenceNeeds, fillGaps, passage, selectEvidence } = require('./evidence-plan');
+const { lookup, missingSubject, submissionGap, taskGuidance, listMembers } = require('./grounding');
 const { createAnswerCache, isFollowUpQuestion } = require('./similar-cache');
 const {
   selectFocusQueries,
@@ -1171,7 +1172,7 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
 
   let tierGuidance = '';
   if (opts.tier === 'complex') {
-    tierGuidance = '先给结论。逐个回答原问中的子问题和约束，比较题可用表格。交代前置条件、适用版本和例外，缺资料的部分单独说明。';
+    tierGuidance = '按问题顺序给出简明结论，每一小问用一到三句话或表格中的一行。优先覆盖所有子问，不主动展开背景或大段代码。仅在用户要求写法或示例时提供最小原文片段。';
   } else if (opts.tier === 'simple') {
     tierGuidance = '这是单点问题，请用一小段直接作答，不要展开无关内容。';
   }
@@ -1231,13 +1232,19 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
     const packed = ctxCapped.map(r => ({ ...r.raw, cid: r.cid || stableCid(r.raw), content: r.body }));
     guidance.push(coverageGuidance(coveragePlan(packed, opts.needs)));
   }
+  if (opts.tier === 'complex') {
+    guidance.push(taskGuidance(question, ctxCapped.map(r => ({
+      cid: r.cid || stableCid(r.raw), file: r.raw.file, section: r.section, content: r.body,
+    }))));
+  }
   if (opts.lowCoverage) {
-    guidance.push('本次检索到的资料相关度偏低：有依据的部分答全并标注依据；对无法确认的部分单独说明"根据当前资料无法确认 XXX"及还缺哪类信息，禁止猜测或补全。');
+    guidance.push('逐项核实依据。只有标题相关或相似名称时，不得推断定义、参数值或操作步骤。将有根据的部分答全，缺少证据的部分明确标出。');
   }
   if (ctxCapped.length) {
     const available = ctxCapped.map(r => '[' + (r.cid || stableCid(r.raw)) + ']').join(' ');
     guidance.push('每个结论后紧跟支持该结论的原文编号，只能从这里逐字复制，不能用文件名代替。' + available +
-      ' 如果没有直接依据，只说明具体缺失的信息，不得借用其他符号的值或引用。');
+      ' 先找直接写出结论的段落。列举多项需要引用覆盖整个列表的总览，或给每项分别标注，不能只引某一个子项。' +
+      ' 没有直接依据时只写“根据当前资料无法确认…”和缺少的证据，不能先给出推测再否认。缺证据声明本身不需要编号。');
   }
   if (guidance.length) {
     userContent += `\n\n（作答要求：${guidance.join(' ')}）`;
@@ -2039,6 +2046,12 @@ async function handleAsk(req, res) {
           const primarySource = routingOn ? preferredSource(question) : 'tianocore-docs';
           if (routingOn) {
             needs = evidenceNeeds(question, tier === 'complex' ? subQueries : []);
+            // Reserve literal names ahead of optional translated subqueries.
+            const names = [lookup(question)?.name, ...listMembers(question)].filter(Boolean);
+            const known = new Set(needs.map(n => n.label.toLowerCase()));
+            const extra = [...new Set(names)].filter(name => !known.has(name.toLowerCase())).map(name =>
+              ({ label: name, q: name, source: primarySource, tokens: [name.toLowerCase()], literal: true }));
+            needs = [...needs.filter(n => n.literal), ...extra, ...needs.filter(n => !n.literal)].slice(0, 10);
             // Preserve named APIs and GUIDs if translation dropped them.
             const explicit = needs.filter(n => n.literal && !searchQuery.includes(n.label));
             if (explicit.length) {
@@ -2200,6 +2213,7 @@ async function handleAsk(req, res) {
         
         if (needs.length) {
           const started = Date.now();
+          let fallbackCalls = 0;
           const filled = await fillGaps(results, recallPool, needs, async need => {
             const params = new URLSearchParams({
               query: need.q, source: need.source, top_k: '6', dedup: 'false',
@@ -2207,15 +2221,25 @@ async function handleAsk(req, res) {
             const response = await httpJson(url + '/search?' + params, {
               timeoutMs: 12000, headers: { 'X-Trace-Id': traceId },
             });
-            return response.body?.results || [];
+            const hits = response.body?.results || [];
+            if (!need.literal || selectEvidence(hits, [need]).selected.length ||
+                /^(edk2-commits|edk2-prs)$/.test(need.source)) return hits;
+            // A preferred collection may not be installed. A literal lookup
+            // in the other collections can still recover the actual symbol.
+            params.delete('source');
+            fallbackCalls++;
+            const broad = await httpJson(url + '/search?' + params, {
+              timeoutMs: 12000, headers: { 'X-Trace-Id': traceId },
+            });
+            return broad.body?.results || [];
           });
           results = filled.results;
           reserved = filled.reserved;
-          turnSearchCalls += filled.calls;
+          turnSearchCalls += filled.calls + fallbackCalls;
           turnSearchMs += Date.now() - started;
           emitTrace({ traceId, stage: 'evidence_coverage', durationMs: Date.now() - started,
             queryHash: qh, requested: needs.length, missing: filled.missing.length,
-            calls: filled.calls, reserved });
+            calls: filled.calls, fallbackCalls, reserved });
         }
 
         // Assign every result a stable citation id (sha1 of the chunk identity)
@@ -2380,13 +2404,16 @@ async function handleAsk(req, res) {
 
       // Never invite a model to fill a completely empty evidence window.
       const firstPrompt = promptFor(tier === 'complex' ? LLM_CTX_CHARS_COMPLEX : 12000);
-      if (!firstPrompt.evidence.length) {
-        publishEvidence([]);
-        const text = /[\u3400-\u9fff]/.test(question)
+      const standalone = !history.length && !prevResults.length && !followUp;
+      const workflow = standalone && submissionGap(question, firstPrompt.evidence);
+      const gap = standalone && (workflow || missingSubject(question, firstPrompt.evidence));
+      if (!firstPrompt.evidence.length || gap) {
+        publishEvidence(firstPrompt.evidence);
+        const text = gap || (/[\u3400-\u9fff]/.test(question)
           ? '当前知识库未找到可引用的正文，无法据此确认答案。请提供相关规范版本、文档或代码片段。'
-          : 'No supporting passage was retrieved. Please provide the relevant specification version, document or code excerpt.';
+          : 'No supporting passage was retrieved. Please provide the relevant specification version, document or code excerpt.');
         sendSSE(res, 'delta', { text });
-        sendSSE(res, 'done', { tier, quality: { status: 'no_evidence', checks: 0 },
+        sendSSE(res, 'done', { tier, model, quality: { status: 'no_evidence', checks: 0, reason: workflow ? 'missing_procedure' : gap ? 'absent_subject' : 'empty' },
           unverifiedCitations: [], ...timingFields() });
         res.end();
         finishTotal('no_evidence');
@@ -2709,7 +2736,7 @@ async function handleAsk(req, res) {
         }),
       });
       const { issues, status, revision, checks, local: cit } = review;
-      if (revision === 'accepted') {
+      if (review.answer !== fullAnswer) {
         fullAnswer = review.answer;
         tokenCount = Math.max(tokenCount, Math.ceil(fullAnswer.length / 4));
         sendSSE(res, 'answer_revision', { answer: fullAnswer });
