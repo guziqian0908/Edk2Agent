@@ -535,6 +535,7 @@ function mdInline(s, cids) {
   s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   s = s.replace(/\[(c[a-f0-9]{6,12})\]/gi, (m, cid) => {
     const n = cids ? cids.get(String(cid).toLowerCase()) : null;
+    if (n == null) return '<span title="引用不在当前证据中">[未核对]</span>';
     return '<a class="cite" href="#src-' + cid + '" data-cid="' + cid + '">' + (n != null ? n : '·') + '</a>';
   });
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
@@ -684,6 +685,7 @@ function addAssistantTurn(turnEl) {
 function snapshotResults(entries) {
   return (entries || []).map((e) => ({
     cid: e.cid || '',
+    _pid: e._pid,
     title: e.title || '',
     source: e.source || '',
     source_display: e.source_display || '',
@@ -749,7 +751,7 @@ function renderEvidence(results) {
     const badge = sourceBadge(r);
     const t = r.title || r.section || r.file || '(无标题)';
     const snippet = r.snippet || '';
-    const url = r.url || '';
+    const url = /^https?:\/\//i.test(r.url || '') ? r.url : '';
     const div = document.createElement('article');
     div.className = 'ev-card';
     if (cid) div.id = 'src-' + cid;
@@ -761,6 +763,8 @@ function renderEvidence(results) {
       (r.section ? '<div class="ev-section">' + esc(r.section) + '</div>' : '') +
       (r.file ? '<div class="ev-file">' + esc(r.file) + '</div>' : '') +
       (snippet ? '<div class="ev-snip">' + esc(snippet.substring(0, 300)) + (snippet.length > 300 ? '…' : '') + '</div>' : '') +
+      (r.content && r.content.length > 300
+        ? '<details><summary>查看完整证据</summary><div style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc(r.content) + '</div></details>' : '') +
       (url ? '<div class="ev-link"><a href="' + esc(url) + '" target="_blank" rel="noopener">打开来源</a></div>' : '');
     list.appendChild(div);
   });
@@ -779,6 +783,7 @@ function paintRail(state) {
 }
 
 function activateTurn(turnEl) {
+  activeTurn = turnEl;
   document.querySelectorAll('.turn').forEach((t) => t.classList.remove('active-turn'));
   if (turnEl) {
     turnEl.classList.add('active-turn');
@@ -809,7 +814,7 @@ function renderTurnMeta(div, d, opts) {
     if (d.model) s += ' · ' + d.model;
     parts.push(s);
   }
-  if (opts && opts.verified) parts.push('已核对原文规格');
+  if (opts && opts.verified) parts.push('引用编号可定位');
   div.innerHTML = parts.map((p, i) => (i && opts && opts.verified && i === parts.length - 1) ? '<b>' + esc(p) + '</b>' : esc(p)).join(' · ');
 }
 
@@ -840,7 +845,6 @@ async function ask(question) {
   const turnEl = addUserMsg(question);
   const body = addAssistantTurn(turnEl);
   turnEl._railState = { results: [], guide: null, pending: true };
-  activeTurn = turnEl;
   activateTurn(turnEl);
   showRailFilled();
   el('evidenceLead').textContent = '正在检索…';
@@ -929,9 +933,9 @@ async function ask(question) {
           turnEl._railState.guide = d;
           if (activeTurn === turnEl) renderGuide(d);
         } else if (type === 'results') {
-          const entries = renderEvidence(d.results || []);
+          const entries = activeTurn === turnEl ? renderEvidence(d.results || []) : (d.results || []);
           turnEl._railState.results = entries;
-          const snapshot = snapshotResults(entries);
+          const snapshot = snapshotResults(entries.filter(r => !r.prevTurn));
           if (turnEl._stacked) {
             turnStack[0] = { turn: 1, results: snapshot };
           } else {
@@ -949,7 +953,7 @@ async function ask(question) {
           donePayload = d;
         } else if (type === 'faithfulness_warn') {
           const claims = (d.claims || []).filter(Boolean);
-          if (claims.length) {
+          if (claims.length || d.note) {
             faithWarnHtml = '<div class="banner faith"><span class="label">忠实度告警</span><div>' +
               esc(d.note || '以下内容未被检索上下文支撑，请谨慎参考。') +
               '</div><ul>' + claims.map((c) => '<li>' + esc(c) + '</li>').join('') + '</ul></div>';
@@ -957,7 +961,7 @@ async function ask(question) {
         } else if (type === 'answer_revision') {
           if (d.answer) {
             answerText = d.answer;
-            faithWarnHtml = null;
+            faithWarnHtml = '<div class="banner faith">回答已修订，请对照原文核实修改内容。</div>';
           }
         } else if (type === 'citation_warn') {
           warnBoxes.push('<div class="banner citewarn"><span class="label">引用告警</span><div>' +
@@ -975,7 +979,10 @@ async function ask(question) {
     if (faithWarnHtml) banners.insertAdjacentHTML('beforeend', faithWarnHtml);
     for (const w of warnBoxes) banners.insertAdjacentHTML('beforeend', w);
     const hasEvidence = (turnEl._railState.results || []).length > 0;
-    renderTurnMeta(metaDiv, donePayload, { verified: hasEvidence && !hasWarn });
+    const cited = [...answerText.matchAll(/\[(c[a-f0-9]{6,12})\]/gi)].map(m => m[1]);
+    const visibleIds = currentCids();
+    renderTurnMeta(metaDiv, donePayload, { verified: hasEvidence && !hasWarn &&
+      cited.length > 0 && cited.every(cid => visibleIds.has(cid.toLowerCase())) });
     scrollBottom();
 
     if (answerText.trim()) {
@@ -1021,7 +1028,8 @@ document.addEventListener('click', (e) => {
   const a = e.target.closest('a.cite');
   if (a) {
     e.preventDefault();
-    const cid = a.getAttribute('data-cid');
+    activateTurn(a.closest('.turn'));
+    const cid = a.getAttribute('data-cid').toLowerCase();
     document.querySelectorAll('.ev-card').forEach((c) => c.classList.remove('flash'));
     document.querySelectorAll('a.cite').forEach((c) => c.classList.remove('active'));
     a.classList.add('active');
