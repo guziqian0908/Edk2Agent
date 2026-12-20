@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -19,6 +20,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from fetchers.evidence_index import symbols
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
@@ -558,7 +561,8 @@ def _fts_query_exprs(query: str, relaxed: bool = False) -> List[str]:
     the FTS5 index is tokenized in English, so a Chinese character appended
     with AND would silently kill every query that contains one.
     """
-    words = [w for w in re.split(r'[\s\W]+', query) if w]
+    # ASCII identifiers often touch Chinese words without a space.
+    words = re.findall(r'[A-Za-z0-9_]+', query)
     clauses: List[str] = []
     for w in words:
         wl = w.lower()
@@ -567,11 +571,12 @@ def _fts_query_exprs(query: str, relaxed: bool = False) -> List[str]:
         if not re.search(r'[a-z]', wl):
             continue
         suffix = '*' if relaxed else ''
-        inner = [wl + suffix]
+        # Quote literal tokens, including FTS operators such as NOT.
+        inner = ['"' + wl + '"' + suffix]
         subs = [p.lower() for p in _camel_split(w)
                 if len(p) >= 2 and p.lower() not in _FTS_STOPWORDS]
         if len(subs) >= 2:
-            inner.append('(' + ' AND '.join(s + suffix for s in subs) + ')')
+            inner.append('(' + ' AND '.join('"' + s + '"' + suffix for s in subs) + ')')
         clauses.append('(' + ' OR '.join(inner) + ')')
     if not clauses:
         return []
@@ -694,6 +699,7 @@ class SearchEngine:
         self._client = None
         self._fts_conn = None
         self._fts_available = False
+        self._symbol_index = False
 
         if preload:
             self.start_preload()
@@ -718,8 +724,8 @@ class SearchEngine:
         """Load the ChromaDB index. Idempotent and thread-safe.
 
         The embedding model is only constructed when a ChromaDB index
-        actually exists. Without an index the lightweight document-file
-        fallback is used, so /health never blocks on a (possibly failing)
+        actually exists. When unavailable, use SQLite first, then the document-file
+        fallback, so /health never blocks on a (possibly failing)
         model download/load.
         """
         with self._lock:
@@ -773,7 +779,7 @@ class SearchEngine:
                 except Exception:
                     pass
                 # Also load the document index so BM25 results can return the
-                # full chunk text (FTS stores only a short snippet).
+                # full chunk text by pid after ranking.
                 self._load_documents_index()
             except ImportError:
                 self._load_documents_index()
@@ -781,7 +787,8 @@ class SearchEngine:
                 # If the embedding model fails to load, degrade gracefully to
                 # the document-file fallback instead of blocking startup.
                 self._load_documents_index()
-                self._load_error = f"ChromaDB unavailable ({e}); using file search"
+                self._collection = None
+                self._load_error = f"ChromaDB unavailable ({e}); using keyword search"
             self._connect_fts()
             self._ready = True
 
@@ -883,7 +890,7 @@ class SearchEngine:
                    status="ok", rewritten=bool(rewrite))
 
         self.load()
-        if self._collection is not None:
+        if self._collection is not None or self._fts_available:
             # Multi-query retrieval: run both the original and the expanded
             # query so each index contributes more diverse candidates.
             queries = list(dict.fromkeys([query, expanded_query]))
@@ -895,24 +902,33 @@ class SearchEngine:
             _t = time.monotonic()
             for q in queries:
                 _t0 = time.monotonic()
-                groups.append(self._search_chroma(q, chroma_cands, source_filter, dedup))
+                groups.append(self._search_chroma(q, chroma_cands, source_filter, dedup)
+                              if self._collection is not None else [])
                 _chroma_ms += (time.monotonic() - _t0) * 1000
                 _t0 = time.monotonic()
                 groups.append(self._search_bm25(q, bm25_cands, source_filter))
                 _bm25_ms += (time.monotonic() - _t0) * 1000
-            # Fusion: dense-first (chroma) ordering with BM25 supplements.
-            # Pure reciprocal-rank fusion over both legs was measured to LOSE
-            # reference hits on Chinese queries (24/62 vs 30/62 for chroma
-            # alone): the BM25 noise candidates dilute the high-quality dense
-            # ranks. So dense results keep priority and BM25 only fills in
-            # documents the dense leg missed (exact EDK2 identifiers, PCD/GUID
-            # names the embeddings blur), never displacing dense hits.
+            exact = self._search_symbols(query, bm25_cands, source_filter)
             candidates = self._fuse_dense_first(
-                groups, min(int(top_k * WINDOW_MULT), MAX_CANDIDATES),
-                dedup=dedup, query=query)
+                groups, bm25_cands, dedup=dedup, query=query, exact=exact)
+            if not candidates and self._collection is None and not _fts_query_exprs(expanded_query):
+                return _add_citation(self._search_files(expanded_query, top_k, source_filter),
+                                     RERANKER_MODEL)
             # BM25 candidates currently carry only pid+score; read their full
             # chunk text now, for the surviving set only (deferred 回表).
             self._attach_content(candidates)
+            for candidate in candidates:
+                # Give the cross-encoder the matching passage, even in a
+                # long code block where the symbol falls outside its prefix.
+                body = candidate.get("content") or candidate.get("snippet") or ""
+                body = re.sub(r"^(?:(?:File|Title|Repo|URL|Chunk|Source|Position):[^\n]*\n)+", "", body)
+                names = candidate.get("matched_symbols", [])
+                if names:
+                    match = re.search(r"(?<![a-z0-9_])(?:" + "|".join(map(re.escape, names)) +
+                                      r")(?![a-z0-9_])", body, re.I | re.ASCII)
+                    if match and match.start() > 600:
+                        body = body[match.start() - 240:]
+                candidate["snippet"] = body[:800]
             # Optional LambdaMART reorder (P3): EDK2_LTR_MODEL points at a
             # trained rank/ranker.txt. The learned scorer reorders the fused
             # window; the cross-encoder rerank below still fine-tunes after.
@@ -929,12 +945,13 @@ class SearchEngine:
             trace_emit(trace_id, "bm25_fts", _bm25_ms, qh,
                        status="ok", queries=len(queries))
             trace_emit(trace_id, "hybrid_retrieval", _retrieval_ms, qh,
-                       status="ok", candidates=len(candidates))
+                       status="ok", candidates=len(candidates), exact=len(exact),
+                       lexical=sum(bool(r.get("lexical")) for r in candidates))
 
             # Rerank any non-empty candidate list, so even out-of-scope
             # queries get a rerank_score/confidence label that tells the LLM
             # the knowledge base does not cover them.
-            if rerank and candidates:
+            if rerank and candidates and self._collection is not None:
                 _t = time.monotonic()
                 reranked = self._rerank_results(query, candidates, top_k, dedup=dedup)
                 trace_emit(trace_id, "rerank",
@@ -1195,13 +1212,17 @@ class SearchEngine:
         if not fts_db.exists():
             return
         try:
-            import sqlite3
             # The connection may be created by the background preload thread
             # but used from request threads, so disable the same-thread check.
             self._fts_conn = sqlite3.connect(
                 str(fts_db), check_same_thread=False)
-            self._fts_available = True
-        except Exception:
+            tables = {r[0] for r in self._fts_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            self._fts_available = 'docs' in tables
+            self._symbol_index = self._fts_available and 'symbol_hits' in tables
+        except sqlite3.Error:
+            if self._fts_conn is not None:
+                self._fts_conn.close()
             self._fts_conn = None
             self._fts_available = False
 
@@ -1222,7 +1243,6 @@ class SearchEngine:
         """
         if not self._fts_available or self._fts_conn is None:
             return []
-        import sqlite3
         exprs = _fts_query_exprs(query)
         if not exprs:
             return []
@@ -1253,6 +1273,36 @@ class SearchEngine:
                     best[pid] = min(best.get(pid, 0.0), float(rank))
 
         ordered = sorted(best.items(), key=lambda kv: kv[1])[:top_k]
+        return self._lexical_rows(ordered)
+
+    def _search_symbols(self, query, limit, source_filter):
+        if not getattr(self, "_symbol_index", False) or limit <= 0:
+            return []
+        hits = {}
+        # Per-name caps ensure that a common symbol cannot mask the rest.
+        for name in symbols(query)[:6]:
+            sql = "SELECT pid, priority FROM symbol_hits WHERE symbol=?"
+            args = [name]
+            if source_filter:
+                sql += " AND source=?"
+                args.append(source_filter)
+            sql += " ORDER BY priority DESC, pid LIMIT ?"
+            try:
+                rows = self._fts_conn.execute(sql, [*args, min(40, limit)]).fetchall()
+            except sqlite3.Error:
+                # A missing/incompatible optional table cannot disable BM25.
+                return []
+            for pid, priority in rows:
+                names, weight = hits.get(pid, ([], 0))
+                hits[pid] = (names + [name], weight + 1 + priority)
+        order = sorted(hits, key=lambda pid: (-hits[pid][1], pid))
+        rows = self._lexical_rows([(pid, 0) for pid in order[:limit]])
+        for row in rows:
+            names, weight = hits[row["_pid"]]
+            row.update(matched_symbols=names, symbol_weight=weight)
+        return rows
+
+    def _lexical_rows(self, ordered):
         results: List[Dict[str, Any]] = []
         for pid, rank in ordered:
             meta = (self._documents[pid]
@@ -1269,6 +1319,7 @@ class SearchEngine:
                 'section': meta.get('section', ''),
                 'snippet': '',
                 'content': '',
+                'lexical': True,
                 '_rrf_weight': BM25_WEIGHT,
             })
         return results
@@ -1289,6 +1340,9 @@ class SearchEngine:
             try:
                 if pid is not None and 0 <= pid < len(self._documents):
                     p = self._documents[pid].get('path', '')
+                    if p and not os.path.exists(p):
+                        # documents.json can refer to a different machine/OS.
+                        p = self.processed_dir / re.split(r"[\\/]", p)[-1]
                     if p and os.path.exists(p):
                         with open(p, 'r', encoding='utf-8',
                                   errors='replace') as f:
@@ -1368,58 +1422,83 @@ class SearchEngine:
                           ranked_groups: List[List[Dict[str, Any]]],
                           limit: int,
                           dedup: bool = True,
-                          query: str = "") -> List[Dict[str, Any]]:
-        """Fuse dense + BM25 results, dense-first.
+                          query: str = "", exact=None) -> List[Dict[str, Any]]:
+        """Use rank positions across legs. Keep space for sparse-only hits.
 
-        The groups list alternates [chroma_q1, bm25_q1, chroma_q2, bm25_q2, ...]
-        for each retrieval query. Dense (chroma) candidates are kept in their
-        original ranked order and de-duplicated by document; BM25 candidates
-        are then appended only if their document was not already produced by
-        the dense leg. This preserves the dense ordering for semantic hits
-        while still surfacing exact keyword hits (EDK2 identifiers, PCD/GUID
-        names) the embeddings miss -- without the noise-dilution that pure RRF
-        fusion caused on Chinese queries.
-
-        With dedup=False the key includes section and chunk ID, so different
-        chunks of the same document can coexist in the candidate window.
+        Rewrites do not cast additional votes for the same passage. Exact
+        matches replace a weaker passage from the same document when using
+        document-level dedup. Raw BM25 scores never compete with cosines.
         """
-        chroma_groups = ranked_groups[0::2]
-        bm25_groups = ranked_groups[1::2]
+        if limit <= 0:
+            return []
 
-        # Chroma distances were converted to similarities in _search_chroma.
-        chroma_items = [it for g in chroma_groups for it in g if it is not None]
+        def key(item):
+            return _result_key(item, dedup)
 
-        def _dense_key(it: Dict[str, Any]) -> float:
-            base = float(it.get('score', -1e9)) * _source_weight(it)
-            if TITLE_BOOST:
-                base += TITLE_BOOST * _lexical_overlap(query, it)
-            return base
+        dense = {}
+        sparse = {}
+        for i, group in enumerate(ranked_groups):
+            target = sparse if i % 2 else dense
+            for rank, item in enumerate(group, 1):
+                if item and (key(item) not in target or rank < target[key(item)][0]):
+                    target[key(item)] = (rank, item)
+        precise = {}
+        for item in exact or []:
+            precise.setdefault(key(item), item)
 
-        chroma_items.sort(key=_dense_key, reverse=True)
+        def lexical_score(k):
+            rank, item = sparse.get(k, (0, None))
+            row = precise.get(k) or item
+            overlap = _lexical_overlap(query, row)
+            return ((1 / (5 + rank) if rank else 0) + 0.25 * overlap +
+                    0.12 * row.get('symbol_weight', 0)) * _source_weight(row)
 
-        out: List[Dict[str, Any]] = []
-        seen: set = set()
-
-        for item in chroma_items:
-            k = _result_key(item, dedup)
-            if k in seen:
-                continue
-            seen.add(k)
+        lexical = sorted(dict.fromkeys([*precise, *sparse]), key=lexical_score, reverse=True)
+        # Repeated mentions of a single API in examples can crowd out
+        # explanatory chapters. Retain the top two distinct BM25 documents
+        # for those queries without displacing the strongest exact match.
+        if precise and len(ranked_groups) > 1 and len(symbols(query)) == 1:
+            original = dict.fromkeys(key(r) for r in ranked_groups[1] if r)
+            lexical = list(dict.fromkeys(lexical[:1] + list(original)[:2] + lexical[1:]))
+        vector = sorted(dense, key=lambda k: (
+            dense[k][1].get('score', 0) * _source_weight(dense[k][1]) +
+            TITLE_BOOST * _lexical_overlap(query, dense[k][1])), reverse=True)
+        # Reserve every fifth slot for lexical hits while both legs have
+        # candidates. A leading exact hit also gets the first slot.
+        out = []
+        used = set()
+        vi = li = 0
+        while len(out) < limit:
+            while vi < len(vector) and vector[vi] in used:
+                vi += 1
+            while li < len(lexical) and lexical[li] in used:
+                li += 1
+            if vi == len(vector) and li == len(lexical):
+                break
+            if vi == len(vector) or (li < len(lexical) and (
+                    (not out and lexical[li] in precise) or len(out) % 5 == 4)):
+                k = lexical[li]
+            else:
+                k = vector[vi]
+            used.add(k)
+            if k in precise:
+                item = dict(precise[k])
+                if k in dense and item.get('_pid') is not None and dense[k][1].get('_pid') == item['_pid']:
+                    # Keep dense content and calibrated similarity for the
+                    # same chunk only. Document-level matches may differ.
+                    item = dict(dense[k][1], matched_symbols=item['matched_symbols'],
+                                symbol_weight=item['symbol_weight'])
+            elif k in dense:
+                item = dict(dense[k][1])
+            else:
+                item = dict(sparse[k][1])
+            # Only agreement or a literal symbol is eligible for the
+            # cross-encoder's top-five safeguard.
+            if dense and (k in precise or (k in dense and k in sparse)):
+                item['rrf'] = ((1 / (60 + dense[k][0]) if k in dense else 0) +
+                               (BM25_WEIGHT / (60 + sparse[k][0]) if k in sparse else 0) +
+                               item.get('symbol_weight', 0) / 60)
             out.append(item)
-            if len(out) >= limit:
-                return out
-
-        for group in bm25_groups:
-            for item in group:
-                if item is None:
-                    continue
-                k = _result_key(item, dedup)
-                if k in seen:
-                    continue
-                seen.add(k)
-                out.append(item)
-                if len(out) >= limit:
-                    return out
         return out
 
 
@@ -1460,6 +1539,8 @@ class SearchEngine:
             'initialized': True,
             'ready': self.is_ready(),
             'chroma_available': self._collection is not None,
+            'fts_available': self._fts_available,
+            'symbol_index': self._symbol_index,
             'indexed_documents': indexed,
             'data_sources': {
                 'tianocore-wiki': {

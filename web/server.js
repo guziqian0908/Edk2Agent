@@ -76,6 +76,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
+const { preferredSource, evidenceNeeds, selectEvidence, fillGaps, passage } = require('./evidence-plan');
 const { createAnswerCache, isFollowUpQuestion } = require('./similar-cache');
 const {
   selectFocusQueries,
@@ -1023,164 +1024,25 @@ function cleanChunk(block) {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-// Same-topic aggregation: the /search endpoint already collapses chunks of
-// the same document to its best chunk. Here we additionally drop low-value
-// boilerplate docs (plain ReadMe/license files, duplicate per-repo
-// CONTRIBUTIONS.txt copies) so the LLM is not distracted by unrelated
-// fragments, and trim to a token budget that fits the model.
-function aggregateContext(results) {
+// Preserve the final retrieval order. Sorting again by raw vector/BM25
+// scores or a fixed wiki-first priority would undo the coverage plan.
+function aggregateContextEnhanced(results, needs = []) {
   const out = [];
-  const seenKeys = new Set();
-  const contributions = [];
+  const seen = new Set();
   for (const r of results) {
-    const file = String(r.file || '');
-    const lower = (file + ' ' + (r.title || '')).toLowerCase();
-    if (/contributions\.txt$/i.test(file)) {
-      // CONTRIBUTIONS.txt carries the commit/contribution rules; all repos
-      // ship mostly identical copies, so keep only the fullest one and drop
-      // the rest to avoid inflating the prompt with near-duplicate text.
-      contributions.push(r);
-      continue;
-    }
-    if (/^readme|readme\.|license|copying|copyright/i.test(lower)
-        && !/specification/i.test(lower)) {
-      continue;
-    }
-    const body = cleanChunk(r.content || r.snippet || '');
-    const key = chunkKey(r);
-    if (!body || seenKeys.has(key)) continue;
-    seenKeys.add(key);
+    const file = r.file || '';
+    if (/(?:^|[\\/])(?:license|copying|copyright)(?:\.\w+)?$/i.test(file)) continue;
+    const key = /contributions\.txt$/i.test(file) ? 'CONTRIBUTIONS' : chunkKey(r);
+    const body = cleanChunk(r.content || r.snippet);
+    if (!body || !key || seen.has(key)) continue;
+    seen.add(key);
     out.push({
-      title: r.title || r.file || 'Untitled',
-      type: r.type || 'docs',
-      source: r.source_display || r.source || '',
-      url: r.url || '',
-      file: r.file || '',
-      section: r.section || '',
-      cid: r.cid || '',
-      body: body.substring(0, 4500),
-    });
-  }
-  // Keep only the fullest CONTRIBUTIONS.txt (they are per-repo copies of the
-  // same rules text, so one authoritative copy is enough for the LLM).
-  contributions.sort((a, b) =>
-    (String(b.content || b.snippet || '').length) -
-    (String(a.content || a.snippet || '').length));
-  const kept = contributions.slice(0, 1);
-  for (const r of kept) {
-    const body = cleanChunk(r.content || r.snippet || '');
-    const key = chunkKey(r);
-    if (!body || seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    out.push({
-      title: r.file || 'Contribution Rules',
-      type: r.type || 'docs',
-      source: r.source_display || r.source || '',
-      url: r.url || '',
-      file: r.file || '',
-      section: r.section || '',
-      cid: r.cid || '',
-      body: body.substring(0, 6000),
-    });
-  }
-  return out;
-}
-
-// Enhanced context aggregation with topic clustering and priority ranking
-function aggregateContextEnhanced(results) {
-  const sourcePriority = {
-    'tianocore-wiki': 100, 'wiki': 100, 'tianocore-docs': 80,
-    'spec': 90, 'specification': 90, 'guide': 70, 'tutorial': 60, 'docs': 50, 'default': 40
-  };
-  
-  const topicClusters = {
-    'commit': ['commit', 'submit', '贡献', 'patch', 'pull request'],
-    'signature': ['签名', 'signature', 'signed-off-by', 'signoff', 'dco'],
-    'coding': ['编码', 'coding', 'code style', '格式', 'format', '规范'],
-    'build': ['构建', 'build', '编译', 'compile', 'toolchain', '工具链'],
-    'driver': ['驱动', 'driver', '模块', 'module', 'protocol', '协议'],
-    'boot': ['启动', 'boot', 'pei', 'dxe', 'bds', 'sec', 'flow'],
-    'security': ['安全', 'security', '漏洞', 'vulnerability', 'mitigation'],
-    'test': ['测试', 'test', '调试', 'debug', '验证', 'validation']
-  };
-  
-  function getTopic(text) {
-    const lower = (text || '').toLowerCase();
-    for (const [topic, keywords] of Object.entries(topicClusters)) {
-      for (const kw of keywords) { if (lower.includes(kw)) return topic; }
-    }
-    return 'general';
-  }
-  
-  function getSourcePriority(source) {
-    const s = (source || '').toLowerCase();
-    for (const [key, priority] of Object.entries(sourcePriority)) {
-      if (s.includes(key)) return priority;
-    }
-    return sourcePriority['default'];
-  }
-  
-  const out = [];
-  const seenKeys = new Set();
-  const contributions = [];
-  const topicGroups = new Map();
-  
-  for (const r of results) {
-    const topic = getTopic(r.title + ' ' + r.section + ' ' + (r.content || r.snippet || ''));
-    if (!topicGroups.has(topic)) topicGroups.set(topic, []);
-    topicGroups.get(topic).push(r);
-  }
-  
-  for (const [topic, group] of topicGroups) {
-    group.sort((a, b) => {
-      const pa = getSourcePriority(a.source_display || a.source);
-      const pb = getSourcePriority(b.source_display || b.source);
-      if (pa !== pb) return pb - pa;
-      return (b.score || 0) - (a.score || 0);
-    });
-    
-    for (const r of group) {
-      const file = String(r.file || '');
-      const lower = (file + ' ' + (r.title || '')).toLowerCase();
-      
-      if (/contributions\.txt$/i.test(file)) { contributions.push(r); continue; }
-      if (/license|copying|copyright/i.test(lower) && !/specification/i.test(lower)) continue;
-      
-      const body = cleanChunk(r.content || r.snippet || '');
-      const key = chunkKey(r);
-      if (!body || seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      
-      const priority = getSourcePriority(r.source_display || r.source);
-      const maxLen = priority >= 90 ? 6000 : priority >= 70 ? 5000 : 4000;
-      
-      out.push({
-        title: r.title || r.file || 'Untitled', type: r.type || 'docs',
-        source: r.source_display || r.source || '', url: r.url || '',
-        file: r.file || '', section: r.section || '', cid: r.cid || '',
-        raw: r, topic: topic, priority: priority,
-        body: body.substring(0, maxLen),
-      });
-    }
-  }
-  
-  contributions.sort((a, b) => (String(b.content || b.snippet || '').length) - (String(a.content || b.snippet || '').length));
-  const kept = contributions.slice(0, 1);
-  for (const r of kept) {
-    const body = cleanChunk(r.content || r.snippet || '');
-    const key = chunkKey(r);
-    if (!body || seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    out.push({
-      title: r.file || 'Contribution Rules', type: r.type || 'docs',
+      title: r.title || file || 'Untitled', type: r.type || 'docs',
       source: r.source_display || r.source || '', url: r.url || '',
-      file: r.file || '', section: r.section || '', cid: r.cid || '',
-      raw: r, topic: 'commit', priority: 95,
-      body: body.substring(0, 6000),
+      file, section: r.section || '', cid: r.cid || '', raw: r,
+      body: passage(body, needs, 6000),
     });
   }
-  
-  out.sort((a, b) => b.priority - a.priority);
   return out;
 }
 
@@ -1237,7 +1099,9 @@ function retrievalCoverage(results) {
   const top = results.slice(0, RERANK_COVERAGE_TOPN);
   let maxScore = 0;
   for (const r of top) {
-    const s = (typeof r.rerank_score === 'number') ? r.rerank_score : (r.score || 0);
+    // Raw BM25 magnitudes are not calibrated probabilities.
+    const s = typeof r.rerank_score === 'number' ? r.rerank_score
+      : r.lexical ? 0 : (r.score || 0);
     if (s > maxScore) maxScore = s;
   }
   return { maxScore, low: RERANK_COVERAGE_GATE && maxScore < RERANK_COVERAGE_THRESHOLD };
@@ -1291,7 +1155,7 @@ function stripReasoning(text) {
 }
 
 function buildMessages(question, results, history, prevResults, opts = {}) {
-  const ctx = aggregateContextEnhanced(results);
+  const ctx = aggregateContextEnhanced(results, opts.needs);
   // prevResults is now a multi-turn list: [{ turn, results }]. Each previous
   // turn's entries are deduplicated against the current ones AND against every
   // closer turn, so the same chunk is never presented twice and no turn can
@@ -1321,7 +1185,16 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
   const CUR_BUDGET = prevEntries.length ? Math.round(MAX_CTX_CHARS * 0.7) : MAX_CTX_CHARS;
   let ctxChars = 0;
   const ctxCapped = [];
-  for (const r of ctx) {
+  const reserved = Math.min(opts.reserved || 0, ctx.length);
+  for (const [index, r] of ctx.entries()) {
+    if (index < reserved) {
+      const room = Math.floor((CUR_BUDGET - ctxChars) / (reserved - index))
+        - 40 - r.title.length - r.section.length;
+      if (room < 1) continue;
+      if (r.body.length > room) {
+        r.body = passage(r.body, opts.needs || [], room);
+      }
+    }
     const entryChars = 40 + (r.title || '').length + (r.section || '').length + (r.body || '').length;
     if (ctxChars + entryChars > CUR_BUDGET && ctxCapped.length > 0) continue;
     ctxCapped.push(r);
@@ -1459,6 +1332,14 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
   const guidance = [];
   if (intentGuidance) guidance.push(intentGuidance);
   if (tierGuidance) guidance.push(tierGuidance);
+  if (opts.needs?.length) {
+    const packed = ctxCapped.map(r => ({ ...r.raw, content: r.body }));
+    const { missing } = selectEvidence(packed, opts.needs);
+    if (missing.length) {
+      guidance.push('以下检索项未检测到直接匹配的证据，请逐项核对原文，缺乏支持时说明资料不足：' +
+        missing.map(n => n.label).join('、'));
+    }
+  }
   if (opts.lowCoverage) {
     guidance.push('本次检索到的资料相关度偏低：有依据的部分答全并标注依据；对无法确认的部分单独说明"根据当前资料无法确认 XXX"及还缺哪类信息，禁止猜测或补全。');
   }
@@ -1840,8 +1721,9 @@ async function rerankResults(question, results, keep) {
   const cand = results.slice(0, 50);
   const payload = cand.map((r, i) => {
     const src = r.file || r.title || '';
-    const txt = (r.text || r.content || '').replace(/\s+/g, ' ').slice(0, 220);
-    return `${i}|${src}|${txt}`;
+    const passage = r.matched_symbols?.length ? r.snippet : r.content;
+    const txt = cleanChunk(passage || r.text || r.snippet || '').replace(/\s+/g, ' ').slice(0, 320);
+    return [i, src, r.section || '', txt].join('|');
   }).join('\n');
   const prompt = `You are a reranker for an EDK2/TianoCore documentation RAG system. Given the user QUESTION and the numbered DOCUMENT CHUNKS below, rank ALL chunks by how well they help answer the question (most relevant first). Prefer chunks that directly define the concept, explain its purpose/usage, or describe the mechanism/process that uses it. Return ONLY a minified JSON array of ALL candidate indices (0..N-1) in descending relevance order. Example: [3,0,7,1,2,...].`;
   try {
@@ -2122,7 +2004,13 @@ async function handleAsk(req, res) {
       };
       emitGuideOnce();
 
-      let results = fresh ? null : getCachedContext(question, compiledContextKey(compiledMatch));
+      const cachedContext = fresh ? null : getCachedContext(question, compiledContextKey(compiledMatch));
+      let results = cachedContext?.results;
+      let needs = cachedContext?.needs || [];
+      let reserved = cachedContext?.reserved || 0;
+      const promptFor = maxCtxChars => buildMessages(question, results, history, prevResults, {
+        maxCtxChars, lowCoverage: coverage.low, tier, needs, reserved,
+      });
       let fromCache = false;
       let evidence = [];
       let displayOrder = [];
@@ -2223,8 +2111,8 @@ async function handleAsk(req, res) {
           // tianocore/edk2 commit records (36k+ chunks): for build/error/commit
           // topics their "Fix ... build error" subjects outrank the real spec
           // docs, so the target chapter (e.g. ModuleWriteGuide 3.7.7) can fall
-          // out of top_k. Run a second query restricted to the authoritative
-          // tianocore-docs source and merge it back in below.
+          // out of top_k. Pair the broad search with a source selected
+          // from the original question, independently of LLM translation.
           const searchStart = Date.now();
           // Routing (2a): shrink recall for simple factual queries (fast path),
           // widen it for complex multi-hop/comparison queries (quality).
@@ -2232,6 +2120,17 @@ async function handleAsk(req, res) {
           const { topK: mainTopK, dedup: mainDedupOn } = retrievalParams(tier);
           const mainDedup = mainDedupOn ? '' : '&dedup=false';
           const routingOn = focusRoutingEnabled();
+          const primarySource = routingOn ? preferredSource(question) : 'tianocore-docs';
+          if (routingOn) {
+            needs = evidenceNeeds(question, tier === 'complex' ? subQueries : []);
+            // Preserve named APIs and GUIDs if translation dropped them.
+            const explicit = needs.filter(n => n.literal && !searchQuery.includes(n.label));
+            if (explicit.length) {
+              const prefix = explicit.map(n => n.label).join(' ');
+              searchQuery = (prefix + ' ' + searchQuery).slice(0, 500);
+              docsQuery = (prefix + ' ' + (docsQuery || '')).trim().slice(0, 500);
+            }
+          }
           const mainPromise = httpJson(`${url}/search?query=${encodeURIComponent(searchQuery)}&top_k=${mainTopK}${mainDedup}`, { timeoutMs: 120000, headers: { 'X-Trace-Id': traceId } });
           // Focused queries pin the rule sub-chunks the broad query misses,
           // and pick a source that is not drowned by commits/prs.
@@ -2239,7 +2138,7 @@ async function handleAsk(req, res) {
           const qBlob = routingMatch ? routeQuestion : [question, translatedQ, expanded].join(' ');
           const docsFocusQueries = selectFocusQueries(routeQuestion, { blob: qBlob, enabled: routingOn });
           const docsPromise = docsQuery
-            ? httpJson(`${url}/search?query=${encodeURIComponent(docsQuery)}&top_k=20&source=tianocore-docs${mainDedup}`, { timeoutMs: 120000, headers: { 'X-Trace-Id': traceId } })
+            ? httpJson(`${url}/search?query=${encodeURIComponent(docsQuery)}&top_k=20&source=${primarySource}${mainDedup}`, { timeoutMs: 120000, headers: { 'X-Trace-Id': traceId } })
               .catch(() => null)
             : Promise.resolve(null);
           const docsFocusPromises = docsFocusQueries.map(({ q: fq, source: fsrc }) =>
@@ -2383,6 +2282,26 @@ async function handleAsk(req, res) {
            } catch (e) { /* non-fatal: keep fused order */ }
          }
         
+        if (needs.length) {
+          const started = Date.now();
+          const filled = await fillGaps(results, recallPool, needs, async need => {
+            const params = new URLSearchParams({
+              query: need.q, source: need.source, top_k: '6', dedup: 'false',
+            });
+            const response = await httpJson(url + '/search?' + params, {
+              timeoutMs: 12000, headers: { 'X-Trace-Id': traceId },
+            });
+            return response.body?.results || [];
+          });
+          results = filled.results;
+          reserved = filled.reserved;
+          turnSearchCalls += filled.calls;
+          turnSearchMs += Date.now() - started;
+          emitTrace({ traceId, stage: 'evidence_coverage', durationMs: Date.now() - started,
+            queryHash: qh, requested: needs.length, missing: filled.missing.length,
+            calls: filled.calls, reserved });
+        }
+
         // Assign every result a stable citation id (sha1 of the chunk identity)
         // BEFORE any parallel rerank can reorder things, so the LLM cites by an
         // id that stays valid regardless of display order.
@@ -2523,7 +2442,7 @@ async function handleAsk(req, res) {
         }
         
         // Cache the results
-        setCachedContext(question, results, compiledContextKey(compiledMatch));
+        setCachedContext(question, { results, needs, reserved }, compiledContextKey(compiledMatch));
         sendSSE(res, 'phase', { step: 'cache_stored', text: '结果已缓存', progress: 30 });
       }
       // Both cache-hit and fresh paths converge here. Ensure a stable cid for
@@ -2601,10 +2520,7 @@ async function handleAsk(req, res) {
           let chars = 0;
           let lastCtxChars = 0;
           try {
-            const messages = buildMessages(question, results, history, prevResults,
-              Object.assign(
-                { maxCtxChars: attemptCtxCaps[attempt - 1] },
-                { lowCoverage: coverage.low, tier }));
+            const messages = promptFor(attemptCtxCaps[attempt - 1]);
             publishEvidence(messages.evidence);
             lastCtxChars = messages.ctxChars;
             const inputChars = messages.reduce(
@@ -2753,7 +2669,7 @@ async function handleAsk(req, res) {
       // single delta.
       if (tokenCount === 0 && (Date.now() - llmStart) < LLM_TOTAL_BUDGET_MS) {
         sendSSE(res, 'phase', { step: 'llm_retry', text: '改用非流式生成…', progress: 75, model });
-        const fbMessages = buildMessages(question, results, history, prevResults, { maxCtxChars: 6000, lowCoverage: coverage.low, tier });
+        const fbMessages = promptFor(6000);
         const fbInputChars = fbMessages.reduce(
           (sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
         emitTrace({
@@ -2887,7 +2803,7 @@ async function handleAsk(req, res) {
         let retryEvidence;
         try {
           process.env.LLM_FREQUENCY_PENALTY = '2.0';
-          const retryMessages = buildMessages(question, results, history, prevResults, { lowCoverage: coverage.low, tier });
+          const retryMessages = promptFor(12000);
           retryEvidence = retryMessages.evidence;
           await raceLlmOnce(retryMessages, {
             onDelta: (t) => { retryText += t; },

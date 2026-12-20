@@ -241,6 +241,8 @@ async function handleInitEdk2Wiki(updateMode = false) {
   if (!fs.existsSync(fetchersDir)) {
     fs.mkdirSync(fetchersDir, { recursive: true });
   }
+  fs.copyFileSync(path.join(packageKbDir, 'fetchers', 'evidence_index.py'),
+                  path.join(fetchersDir, 'evidence_index.py'));
   const srcInitScript = path.join(packageKbDir, 'fetchers', 'init_kb.py');
   const dstInitScript = path.join(fetchersDir, 'init_kb.py');
   if (fs.existsSync(srcInitScript)) {

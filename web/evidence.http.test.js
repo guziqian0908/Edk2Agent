@@ -12,6 +12,7 @@ const { once } = require('node:events');
 test('prompt evidence survives reranking, revisions, cache replay and history', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edk2-evidence-'));
   let searches = 0, analyses = 0, ranks = 0;
+  const calls = [];
   let prompt, judgment, mode = 'normal';
   const ids = text => [...text.matchAll(/^\[(c[a-f0-9]{8})\] /gm)].map(m => m[1]);
   const upstream = http.createServer(async (req, res) => {
@@ -20,6 +21,17 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
     if (url.pathname === '/health') return json({ ready: true });
     if (url.pathname === '/search') {
       searches++;
+      if (mode === 'coverage') {
+        const params = Object.fromEntries(url.searchParams);
+        calls.push(params);
+        const retry = params.top_k === '6';
+        const name = retry ? params.query : 'OpenProtocol';
+        return json({ results: [{
+          _pid: retry ? 122 : 121, title: 'Services', file: name + '.rst',
+          section: 'Interface', source: 'uefi-specs', score: .85,
+          content: 'File: meta\n\n' + 'filler '.repeat(1600) + name + ' reference text',
+        }] });
+      }
       const offset = url.searchParams.has('source') ? 10 : 0;
       return json({ results: Array.from({ length: 10 }, (_, i) => ({
         _pid: i + offset, source: 'tianocore-docs', score: .9,
@@ -147,4 +159,27 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.ok(history('results').at(-1).results.some(r => r.cid === previous.cid && r.prevTurn === 1));
   assert.deepEqual(history('citation_warn'), []);
   assert.equal(answerCache.getExact(follow, 'local-test'), null);
+
+  mode = 'coverage';
+  process.env.FOCUS_TOPIC_ROUTING = 'true';
+  const multi = 'UEFI 规范中 OpenProtocol 与 LocateHandleBuffer 有哪些区别？';
+  const covered = await ask({ question: multi, fresh: true });
+  const retries = calls.filter(c => c.top_k === '6');
+  assert.ok(calls.some(c => c.top_k === '20' && c.source === 'uefi-specs' &&
+    c.query.includes('OpenProtocol') && c.query.includes('LocateHandleBuffer')));
+  assert.deepEqual(retries, [{ query: 'LocateHandleBuffer', source: 'uefi-specs', top_k: '6', dedup: 'false' }]);
+  const packed = covered('results').at(-1).results;
+  assert.equal(packed.length, 2);
+  assert.match(prompt, /OpenProtocol reference text/);
+  assert.match(prompt, /LocateHandleBuffer reference text/);
+  assert.deepEqual(packed.map(r => r.cid).sort(), ids(prompt).sort());
+  assert.ok(!prompt.includes('以下检索项未检测到直接匹配的证据'));
+
+  // History bypasses the whole-answer cache, but can reuse the retrieval plan.
+  const callCount = calls.length;
+  const reused = await ask({ question: multi, prevResults: [previous] });
+  assert.equal(calls.length, callCount);
+  assert.ok(reused('results').at(-1).from_cache);
+  assert.match(prompt, /OpenProtocol reference text/);
+  assert.match(prompt, /LocateHandleBuffer reference text/);
 });

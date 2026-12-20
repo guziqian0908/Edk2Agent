@@ -24,6 +24,11 @@ import sys
 import time
 from pathlib import Path
 
+if __package__:
+    from .evidence_index import build_symbol_index
+else:
+    from evidence_index import build_symbol_index
+
 KB_DATA = Path(os.environ.get(
     "EDK2_KB_DATA", str(Path.home() / ".edk2-opencode" / "kb" / "data")))
 SRC = KB_DATA / "edk2-mdepkg" / "MdePkg"
@@ -223,6 +228,7 @@ def build_fts(documents):
     conn.executemany(
         "INSERT INTO docs (pid, source, title, url, file, repo, section, body) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    build_symbol_index(conn, rows)
     conn.commit()
     conn.execute("INSERT INTO docs(docs) VALUES('optimize')")
     conn.commit()
