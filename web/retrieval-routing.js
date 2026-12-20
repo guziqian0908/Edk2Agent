@@ -437,10 +437,10 @@ function retrievalParams(tier) {
 
 function chunkKey(r) {
   if (!r) return '';
-  if (r.url) return r.url;
-  const file = r.file || '';
-  if (file) return r.section ? `${file}#${r.section}` : file;
-  return r.title || r.section || (r._pid != null ? String(r._pid) : '') || '';
+  const base = r.url || r.file || r.title || '';
+  const section = r.section ? '#' + r.section : '';
+  const part = r._pid != null ? '@' + r._pid : '';
+  return base + section + part;
 }
 
 function isNoiseChunk(r) {

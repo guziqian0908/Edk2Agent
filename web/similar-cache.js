@@ -32,8 +32,8 @@
  * What is stored is decided by the caller. Follow-up turns ("详细说说",
  * "上面那个", "它和 PCD 的区别") are not meaningful alone — use
  * isFollowUpQuestion() and do not store or replay those. The web UI sends
- * localStorage history on every request, so an empty history is NOT required
- * for a standalone technical question to be cached.
+ * localStorage history on every request. Only independent entries can be
+ * shared. Callers must not store answers conditioned on personal history.
  */
 
 const SYNONYM_GROUPS = [
@@ -119,6 +119,15 @@ function stripWrappers(norm) {
   return s;
 }
 
+// Extract before punctuation stripping: normalization can erase signs,
+// thresholds and version boundaries. Keep order and multiplicity for
+// comparisons, including Chinese conditions that barely change Jaccard.
+function conditions(question) {
+  const text = String(question || '').normalize('NFKC').toLowerCase();
+  const terms = text.match(/[a-z_][a-z0-9_]*|0x[0-9a-f]+|\d+(?:\.\d+)*|!=|<=|>=|==|[<>≤≥≠=+\-]|不|未|无|非|禁止|禁用|启用|允许|必须|无需|需要|之前|之后|以前|以后|前|后|先|再|早于|晚于|大于|小于|等于|至少|至多|最多|最少|开启|关闭|停用/g);
+  return JSON.stringify(terms || []);
+}
+
 function indexQuestion(question) {
   const norm = normalizeForSimilarity(question);
   const tokens = new Set();
@@ -132,7 +141,7 @@ function indexQuestion(question) {
   for (const run of cjkRuns) {
     for (let i = 0; i < run.length - 1; i++) tokens.add('b:' + run.slice(i, i + 2));
   }
-  return { norm, tokens, ids };
+  return { norm, tokens, ids, conditions: conditions(question) };
 }
 
 function sameIds(a, b) {
@@ -164,7 +173,7 @@ function jaccard(a, b) {
  */
 function lexicalScore(left, right, cfg) {
   if (!left.norm || !right.norm) return 0;
-  if (!sameIds(left.ids, right.ids)) return 0;
+  if (left.conditions !== right.conditions || !sameIds(left.ids, right.ids)) return 0;
   const a = stripWrappers(left.norm);
   const b = stripWrappers(right.norm);
   if (a && a === b) return 1;
@@ -211,10 +220,6 @@ function createAnswerCache(opts = {}) {
     return `${model || '?'}|${normalizeQuery(question)}`;
   }
 
-  function looseKey(question, model) {
-    return `${model || '?'}|${normalizeForSimilarity(question)}`;
-  }
-
   function drop(key) {
     const entry = map.get(key);
     if (!entry) return;
@@ -241,9 +246,6 @@ function createAnswerCache(opts = {}) {
 
   function remember(entry) {
     const indexed = indexQuestion(entry.question);
-    entry._norm = indexed.norm;
-    entry._tokens = indexed.tokens;
-    entry._ids = indexed.ids;
     entry._loose = `${entry.model || '?'}|${indexed.norm}`;
     entry._indexed = indexed;
   }
@@ -295,11 +297,10 @@ function createAnswerCache(opts = {}) {
       const looseHitKey = loose.get(lk);
       if (looseHitKey) {
         const entry = live(looseHitKey);
-        if (entry && entry.model === (model || '?')) {
+        if (entry && entry.model === (model || '?') && entry._indexed.conditions === indexed.conditions) {
           return { entry: touch(looseHitKey, entry), similarity: 1 };
         }
       }
-      const probe = { norm: indexed.norm, tokens: indexed.tokens, ids: indexed.ids };
       let best = null;
       let bestKey = null;
       let bestScore = 0;
@@ -309,11 +310,7 @@ function createAnswerCache(opts = {}) {
           drop(key);
           continue;
         }
-        const score = lexicalScore(
-          probe,
-          { norm: entry._norm, tokens: entry._tokens, ids: entry._ids },
-          cfg,
-        );
+        const score = lexicalScore(indexed, entry._indexed, cfg);
         if (score > bestScore) {
           bestScore = score;
           best = entry;
@@ -329,7 +326,9 @@ function createAnswerCache(opts = {}) {
      * so cosine similarity is the dot product. Returns { entry, similarity }
      * or null. Similarity must be strictly above semanticThreshold.
      */
-    bestSemantic(vec, model) {
+    bestSemantic(vec, model, question) {
+      if (!question) return null;
+      const required = conditions(question);
       if (!Array.isArray(vec) || !vec.length) return null;
       const modelKey = model || '?';
       let best = null;
@@ -337,7 +336,7 @@ function createAnswerCache(opts = {}) {
       let bestSim = cfg.semanticThreshold;
       const now = cfg.now();
       for (const [key, entry] of map) {
-        if (entry.model !== modelKey) continue;
+        if (entry.model !== modelKey || entry._indexed.conditions !== required) continue;
         if (now - entry.timestamp >= cfg.ttlMs) {
           drop(key);
           continue;

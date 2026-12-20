@@ -1,0 +1,3 @@
+# These fixtures have byte-for-byte checksums in test_gold_recall.py.
+edk2-kb/eval/gold_source_chapters.json text eol=lf
+edk2-kb/eval/kb_file_map_q27_q35.md text eol=lf

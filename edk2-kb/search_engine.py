@@ -184,6 +184,12 @@ def _doc_key(item):
     return (item.get('source'), item.get('file') or item.get('title'))
 
 
+def _result_key(item, dedup):
+    if dedup:
+        return _doc_key(item)
+    return (*_doc_key(item), item.get('section') or '', item.get('_pid'))
+
+
 def _parse_source_weights() -> dict:
     """Optional per-source score multipliers for retrieval.
 
@@ -889,7 +895,7 @@ class SearchEngine:
             _t = time.monotonic()
             for q in queries:
                 _t0 = time.monotonic()
-                groups.append(self._search_chroma(q, chroma_cands, source_filter))
+                groups.append(self._search_chroma(q, chroma_cands, source_filter, dedup))
                 _chroma_ms += (time.monotonic() - _t0) * 1000
                 _t0 = time.monotonic()
                 groups.append(self._search_bm25(q, bm25_cands, source_filter))
@@ -930,7 +936,7 @@ class SearchEngine:
             # the knowledge base does not cover them.
             if rerank and candidates:
                 _t = time.monotonic()
-                reranked = self._rerank_results(query, candidates, top_k)
+                reranked = self._rerank_results(query, candidates, top_k, dedup=dedup)
                 trace_emit(trace_id, "rerank",
                            (time.monotonic() - _t) * 1000, qh,
                            status="error" if self._rerank_error else "ok",
@@ -946,10 +952,7 @@ class SearchEngine:
             for c in candidates:
                 if c is None:
                     continue
-                if dedup:
-                    k = _doc_key(c)
-                else:
-                    k = (_doc_key(c)[0], _doc_key(c)[1], c.get('section') or '')
+                k = _result_key(c, dedup)
                 if k in seen:
                     continue
                 seen.add(k)
@@ -964,15 +967,16 @@ class SearchEngine:
                    status="ok", results=len(results))
         return _add_citation(results, RERANKER_MODEL)
     
-    def _rerank_results(self, query: str, candidates: List[Dict], 
-                        top_k: int) -> List[Dict]:
+    def _rerank_results(self, query: str, candidates: List[Dict],
+                        top_k: int, dedup: bool = True) -> List[Dict]:
         """Rerank search results using cross-encoder.
 
         Args:
             query: Original query (not expanded)
             candidates: Initial search results
             top_k: Number of results to return
-        
+            dedup: Match fusion identity (document or individual chunk).
+
         Returns:
             Reranked top_k results
         """
@@ -998,17 +1002,17 @@ class SearchEngine:
             # Score with cross-encoder
             rer_scores = self._reranker.predict(pairs)
             rer_scores = list(rer_scores)
-            rrf_vals = [float(c.get('rrf', 0.0)) for c in candidates]
-
-            # Blend the cross-encoder score with the RRF retrieval score:
-            # min-max normalize each to [0, 1] so the weights are comparable
-            # across reranker score scales (bge sigmoid vs ms-marco logits).
+            # Dense-first candidates carry no RRF evidence. A constant
+            # vector must not turn insertion order into a top-five guarantee.
             rer_n = _minmax(rer_scores)
-            rrf_n = _minmax(rrf_vals)
-            fused = [
-                (1.0 - RERANK_HYBRID_BETA) * a + RERANK_HYBRID_BETA * b
-                for a, b in zip(rer_n, rrf_n)
-            ]
+            rrf_vals = [float(c.get('rrf') or 0) for c in candidates]
+            has_rrf = max(rrf_vals) - min(rrf_vals) >= 1e-9
+            if has_rrf:
+                beta = RERANK_HYBRID_BETA
+                fused = [(1 - beta) * a + beta * b
+                         for a, b in zip(rer_n, _minmax(rrf_vals))]
+            else:
+                fused = rer_n
             # Optional per-source re-weighting (EDK2_SOURCE_WEIGHTS): lets the
             # authoritative docs out-rank high-volume low-signal sources.
             if SOURCE_WEIGHTS:
@@ -1025,61 +1029,40 @@ class SearchEngine:
             scored = list(zip(candidates, fused, rer_scores))
             scored.sort(key=lambda x: x[1], reverse=True)
 
-            # Deduplicate by source document (a single file may have several
-            # matching chunks), keeping the highest-scoring chunk per doc.
-            results = []
-            seen_docs = set()
-            fused_by_doc = {}
-            for candidate, fscore, rscore in scored:
-                doc_key = _doc_key(candidate)
-                fused_by_doc.setdefault(doc_key, fscore)
-                if doc_key in seen_docs:
-                    continue
-                seen_docs.add(doc_key)
-                candidate['rerank_score'] = float(rscore)
-                candidate.pop('rrf', None)
-                results.append(candidate)
-                if len(results) >= top_k:
-                    break
+            # Keep the highest scoring representative of each requested
+            # identity. Reserve genuine RRF leaders before slicing top_k so
+            # displaced hits remain eligible for the tail.
+            unique = {}
+            for candidate, _, score in scored:
+                key = _result_key(candidate, dedup)
+                if key not in unique:
+                    row = dict(candidate, rerank_score=float(score))
+                    row.pop('rrf', None)
+                    unique[key] = row
 
-            # RRF fallback: if a top-N RRF document was pushed out of the
-            # top-5 by the reranker, force it back in (replace the weakest
-            # top-5 entry). Both retrieval legs agreeing is a strong signal
-            # the reranker is wrong (typically a bad 500-char snippet).
-            if len(results) >= 5 and RERANK_RRF_FALLBACK_TOPK > 0:
-                rrf_order = sorted(
-                    range(len(candidates)),
-                    key=lambda i: rrf_n[i], reverse=True
-                )[:RERANK_RRF_FALLBACK_TOPK]
-                top5 = results[:5]
-                top5_keys = {_doc_key(c) for c in top5}
-                rest = results[5:]
-                for idx in rrf_order:
-                    candidate = candidates[idx]
-                    dk = _doc_key(candidate)
-                    if dk in top5_keys:
-                        continue
-                    rest = [x for x in rest if _doc_key(x) != dk]
-                    weakest = min(
-                        range(5),
-                        key=lambda i: fused_by_doc.get(_doc_key(top5[i]), 0.0),
-                    )
-                    weak_dk = _doc_key(top5[weakest])
-                    top5[weakest] = candidate
-                    candidate.pop('rrf', None)
-                    top5_keys.discard(weak_dk)
-                    top5_keys.add(dk)
-                results = top5 + rest
+            keys = list(unique)
+            if has_rrf and top_k >= 5 and len(keys) > 5 and RERANK_RRF_FALLBACK_TOPK > 0:
+                leaders = sorted(zip(candidates, rrf_vals), key=lambda x: x[1], reverse=True)
+                protected = set()
+                for candidate, rrf in leaders:
+                    if rrf <= 0 or len(protected) >= min(5, RERANK_RRF_FALLBACK_TOPK):
+                        break
+                    protected.add(_result_key(candidate, dedup))
+                for key in keys:
+                    if len(protected) == 5:
+                        break
+                    protected.add(key)
+                keys = [k for k in keys if k in protected] + [k for k in keys if k not in protected]
 
-            return results
-            
+            return [unique[key] for key in keys[:top_k]]
+
         except Exception as e:
             # If reranking fails, return original candidates
             self._rerank_error = str(e)
             return candidates[:top_k]
 
     def _search_chroma(self, query: str, top_k: int,
-                       source_filter: Optional[str]) -> List[Dict[str, Any]]:
+                       source_filter: Optional[str], dedup: bool = True) -> List[Dict[str, Any]]:
         try:
             where_filter = None
             if source_filter:
@@ -1103,11 +1086,6 @@ class SearchEngine:
                     if source_filter and source != source_filter:
                         continue
 
-                    source_key = f"{source}:{metadata.get('file') or metadata.get('title', '')}:{metadata.get('section', '')}"
-                    if source_key in seen_sources:
-                        continue
-                    seen_sources.add(source_key)
-
                     pid = None
                     try:
                         cid = results['ids'][0][i]
@@ -1115,6 +1093,12 @@ class SearchEngine:
                             pid = int(cid[4:])
                     except (KeyError, IndexError, TypeError, ValueError):
                         pass
+
+                    source_key = (source, metadata.get('file') or metadata.get('title'),
+                                  metadata.get('section'), None if dedup else pid)
+                    if source_key in seen_sources:
+                        continue
+                    seen_sources.add(source_key)
 
                     raw_score = round(
                         1.0 - results['distances'][0][i], 4
@@ -1396,22 +1380,13 @@ class SearchEngine:
         names) the embeddings miss -- without the noise-dilution that pure RRF
         fusion caused on Chinese queries.
 
-        With dedup=False the dedup key widens to (doc, section) so several
-        sections of the same document can coexist in the candidate window.
+        With dedup=False the key includes section and chunk ID, so different
+        chunks of the same document can coexist in the candidate window.
         """
         chroma_groups = ranked_groups[0::2]
         bm25_groups = ranked_groups[1::2]
 
-        def key_of(item: Dict[str, Any]):
-            dk = _doc_key(item)
-            if dedup:
-                return dk
-            return (dk[0], dk[1], item.get('section') or '')
-
-        # Merge all dense groups and sort by retrieval score, so the best
-        # dense hit from any query variant (original vs expanded) wins rather
-        # than whichever query ran first. score is the Chroma distance which
-        # is LOWER = closer, so ascending order.
+        # Chroma distances were converted to similarities in _search_chroma.
         chroma_items = [it for g in chroma_groups for it in g if it is not None]
 
         def _dense_key(it: Dict[str, Any]) -> float:
@@ -1426,7 +1401,7 @@ class SearchEngine:
         seen: set = set()
 
         for item in chroma_items:
-            k = key_of(item)
+            k = _result_key(item, dedup)
             if k in seen:
                 continue
             seen.add(k)
@@ -1438,13 +1413,13 @@ class SearchEngine:
             for item in group:
                 if item is None:
                     continue
-                k = key_of(item)
+                k = _result_key(item, dedup)
                 if k in seen:
                     continue
                 seen.add(k)
                 out.append(item)
                 if len(out) >= limit:
-                    break
+                    return out
         return out
 
 

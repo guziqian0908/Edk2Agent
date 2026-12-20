@@ -91,7 +91,7 @@ const {
   compiledWikiEnabled,
   defaultCompiledWikiDir,
   loadCompiledWiki,
-  matchCompiledWiki,
+  matchQuestionWiki,
   sourceFileSet,
   sourcePathAnchors,
   downrankFiles,
@@ -271,11 +271,9 @@ function setCachedContext(query, data, keyExtra) {
 //               the daemon, so it does not pay embed or retrieval.
 //   * semantic— bge-m3 cosine >= SEMANTIC_CACHE_THRESHOLD via daemon /embed.
 //
-// The web UI always attaches localStorage history, so storage is NOT gated
-// on an empty history. Follow-up turns (isFollowUpQuestion) are neither
-// stored nor replayed: "详细说说" is not a stable question. Keyed by model.
-// TTL (default 30 min) and process restart bound staleness; {"fresh":true}
-// skips lookup and the new answer replaces the entry.
+// Standalone questions can read shared entries even if the browser sends
+// history. Never publish a history-conditioned generation into that cache.
+// fresh:true skips answer, retrieval and query-analysis lookups.
 const SEMANTIC_CACHE = process.env.SEMANTIC_CACHE !== 'false';
 const answerCache = createAnswerCache();
 
@@ -365,7 +363,7 @@ function replayCachedAnswer(res, cached, question, match = 'exact', startTs = nu
     cache_match: match,
   });
   sendSSE(res, 'results', {
-    results: (cached.results || []).slice(0, 10),
+    results: cached.results || [],
     daemon: null,
     from_cache: true,
     semantic,
@@ -401,12 +399,13 @@ function rerankDocuments(query, docs, opts = {}) {
     
     const candidates = opts.candidates || RERANK_CANDIDATES;
     const snippetChars = opts.snippetChars || RERANK_SNIPPET_CHARS;
-    const fallback = () => docs.sort((a, b) => (b.score || 0) - (a.score || 0));
+    const fallback = () => docs.slice().sort((a, b) => (b.score || 0) - (a.score || 0));
     
     // Trim payload before sending: the reranker only needs title/section/
     // snippet. Sending full content blobs makes the HTTP request large, which
     // can abort the single-threaded rerank server or hit its read timeout.
     const slim = (docs || []).slice(0, candidates).map((d) => ({
+      cid: d.cid,
       title: d.title || '',
       section: d.section || '',
       snippet: String(d.snippet || d.content || '').slice(0, snippetChars),
@@ -1145,7 +1144,7 @@ function aggregateContextEnhanced(results) {
       const lower = (file + ' ' + (r.title || '')).toLowerCase();
       
       if (/contributions\.txt$/i.test(file)) { contributions.push(r); continue; }
-      if (/^readme|readme\.|license|copying|copyright/i.test(lower) && !/specification/i.test(lower)) continue;
+      if (/license|copying|copyright/i.test(lower) && !/specification/i.test(lower)) continue;
       
       const body = cleanChunk(r.content || r.snippet || '');
       const key = chunkKey(r);
@@ -1159,7 +1158,7 @@ function aggregateContextEnhanced(results) {
         title: r.title || r.file || 'Untitled', type: r.type || 'docs',
         source: r.source_display || r.source || '', url: r.url || '',
         file: r.file || '', section: r.section || '', cid: r.cid || '',
-        topic: topic, priority: priority,
+        raw: r, topic: topic, priority: priority,
         body: body.substring(0, maxLen),
       });
     }
@@ -1176,7 +1175,7 @@ function aggregateContextEnhanced(results) {
       title: r.file || 'Contribution Rules', type: r.type || 'docs',
       source: r.source_display || r.source || '', url: r.url || '',
       file: r.file || '', section: r.section || '', cid: r.cid || '',
-      topic: 'commit', priority: 95,
+      raw: r, topic: 'commit', priority: 95,
       body: body.substring(0, 6000),
     });
   }
@@ -1219,6 +1218,9 @@ function sanitizeResultList(raw) {
     }
     const content = typeof r.content === 'string' ? r.content : (typeof r.snippet === 'string' ? r.snippet : '');
     if (content) item.content = content.slice(0, 8000);
+    if (Number.isSafeInteger(r._pid)) item._pid = r._pid;
+    if (!/^c[0-9a-f]{6,12}$/i.test(item.cid || '')) delete item.cid;
+    if (!/^https?:\/\//i.test(item.url || '')) delete item.url;
     if (!item.title && !item.file && !item.content) continue;
     out.push(item);
   }
@@ -1259,7 +1261,7 @@ function validateCitations(answer, results) {
 
 // Parse the L3 fact-checker's JSON output into a cleaned claim list.
 function parseUnsupportedClaims(text) {
-  if (!text) return [];
+  if (!text) return null;
   try {
     const m = String(text).replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
     const lo = m.indexOf('{');
@@ -1271,8 +1273,8 @@ function parseUnsupportedClaims(text) {
         .map(x => x.trim().slice(0, 150))
         .slice(0, 5);
     }
-  } catch { /* judge returned non-JSON -> no claims */ }
-  return [];
+  } catch { /* distinguish judge failure from a clean result */ }
+  return null;
 }
 
 // Strip reasoning/thinking artifacts that some models leak into the answer
@@ -1294,7 +1296,7 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
   // turn's entries are deduplicated against the current ones AND against every
   // closer turn, so the same chunk is never presented twice and no turn can
   // hoard the budget.
-  const seenKeys = new Set(ctx.map(r => chunkKey(r)));
+  const seenKeys = new Set(ctx.map(r => r.cid || stableCid(r.raw)));
   const prevTurns = (prevResults || []).slice()
     .sort((a, b) => (a.turn || 1) - (b.turn || 1)); // closest turn first
   const prevEntries = [];
@@ -1302,7 +1304,7 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
     const turn = Math.max(1, Math.floor(t.turn || 1));
     const entries = aggregateContextEnhanced(t.results || []);
     for (const p of entries) {
-      const key = chunkKey(p);
+      const key = p.cid || stableCid(p.raw);
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       prevEntries.push({ ...p, prev: true, prevTurn: turn });
@@ -1321,7 +1323,7 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
   const ctxCapped = [];
   for (const r of ctx) {
     const entryChars = 40 + (r.title || '').length + (r.section || '').length + (r.body || '').length;
-    if (ctxChars + entryChars > CUR_BUDGET && ctxCapped.length > 0) break;
+    if (ctxChars + entryChars > CUR_BUDGET && ctxCapped.length > 0) continue;
     ctxCapped.push(r);
     ctxChars += entryChars;
   }
@@ -1340,7 +1342,7 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
     let used = 0;
     for (const r of byTurn.get(n)) {
       const entryChars = 40 + (r.title || '').length + (r.section || '').length + (r.body || '').length;
-      if (used + entryChars > share && used > 0) break;
+      if (used + entryChars > share) continue;
       ctxCapped.push(r);
       ctxChars += entryChars;
       used += entryChars;
@@ -1378,7 +1380,7 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
     const tag = r.prev
       ? (r.prevTurn === 1 ? '[上一轮检索] ' : '[前' + r.prevTurn + '轮检索] ')
       : '';
-    const cid = r.cid || stableCid(r);
+    const cid = r.cid || stableCid(r.raw);
     return (
       `[${cid}] ${tag}${r.title}\n` +
       (r.type ? `Type: ${r.type}\n` : '') +
@@ -1464,6 +1466,12 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
     userContent += `\n\n（作答要求：${guidance.join(' ')}）`;
   }
   messages.push({ role: 'user', content: userContent });
+  // Array properties stay local when the messages are serialized to JSON.
+  // Keep exactly the cleaned, budgeted text exposed to this generation.
+  messages.evidence = ctxCapped.map(r => ({
+    ...r.raw, cid: r.cid || stableCid(r.raw), content: r.body, snippet: r.body.slice(0, 800),
+    ...(r.prev ? { prevTurn: r.prevTurn } : {}),
+  }));
   messages.prevCount = ctxCapped.filter(r => r.prev).length;
   messages.ctxCount = ctxCapped.length;
   messages.ctxChars = ctxChars;
@@ -1771,12 +1779,12 @@ const MAX_SUB_QUERIES = 4;
 // so the rollback path is the original translation / decompose / paraphrase
 // prompts with no second LLM round-trip.
 
-async function analyzeQuery(question, tier) {
+async function analyzeQuery(question, tier, fresh = false) {
   const relational = relationalExpansionEnabled();
   const decompose = tier === 'complex';
   const paraphrase = tier === 'simple';
   const key = normalizeQuery(question) + '\n' + tier + '\n' + (relational ? '1' : '0');
-  const hit = translationCache.get(key);
+  const hit = !fresh && translationCache.get(key);
   if (hit && (Date.now() - hit.timestamp) < TRANSLATION_TTL_MS) return hit.data;
   // The corpus is English-only: a question that is already pure ASCII (English
   // phrasing, EDK2 identifiers, error codes) is used verbatim, skipping a full
@@ -2049,7 +2057,7 @@ async function handleAsk(req, res) {
       // COMPILED_WIKI=false leaves the previous cache behavior in place.
       const wikiOn = compiledWikiEnabled();
       let compiledMatch = wikiOn
-        ? matchCompiledWiki(question, compiledPages, { extraText: expandChineseQuery(question) })
+        ? matchQuestionWiki(question, compiledPages)
         : null;
       if (!fresh && !followUp) {
         const cachedAnswer = considerCachedAnswer(
@@ -2085,7 +2093,7 @@ async function handleAsk(req, res) {
       // Embedding the query is ~tens of ms and lets near-synonym questions
       // reuse a prior generation when the lexical rules do not cover them.
       if (!fresh && !followUp && SEMANTIC_CACHE) {
-        const semHit = answerCache.bestSemantic(await embedQuery(question, url), model);
+        const semHit = answerCache.bestSemantic(await embedQuery(question, url), model, question);
         if (semHit && cacheReplayAllowed(semHit.entry, compiledMatch, { enabled: wikiOn })) {
           const cacheStart = Date.now();
           replayCachedAnswer(res, semHit.entry, question, 'semantic', startedAt, semHit.similarity, compiledMatch);
@@ -2114,8 +2122,19 @@ async function handleAsk(req, res) {
       };
       emitGuideOnce();
 
-      let results = getCachedContext(question, compiledContextKey(compiledMatch));
+      let results = fresh ? null : getCachedContext(question, compiledContextKey(compiledMatch));
       let fromCache = false;
+      let evidence = [];
+      let displayOrder = [];
+      // Background ranking can change display order, never membership or
+      // content. A retry with a smaller prompt replaces the whole snapshot.
+      const publishEvidence = (snapshot) => {
+        const ranks = new Map(displayOrder.map((cid, i) => [cid, i]));
+        evidence = snapshot.slice().sort((a, b) =>
+          (ranks.get(a.cid) ?? Infinity) - (ranks.get(b.cid) ?? Infinity));
+        sendSSE(res, 'results', { results: evidence, daemon: url, from_cache: fromCache,
+          reranked: displayOrder.length > 0 });
+      };
       
       if (results) {
         fromCache = true;
@@ -2125,6 +2144,7 @@ async function handleAsk(req, res) {
         sendSSE(res, 'phase', { step: 'search', text: '正在检索知识库…', progress: 20 });
         let searchResp;
         let docsFocusHits = [];
+        let routingMatch = null;
         let recallPool = [];
         try {
           // Cross-lingual vector recall is weak: Chinese queries ("排版/空白")
@@ -2138,22 +2158,23 @@ async function handleAsk(req, res) {
           // sub-queries, and (unless RELATIONAL_QUERY_EXPANSION=false) 2–3
           // related-concept queries. A compiled-wiki hit asks that call about
           // canonical + sense, then drops distinguishes_from phrases.
-          const wikiHintEarly = compiledMatch ? relationalExpansionHint(compiledMatch) : null;
-          let analysisInput = wikiHintEarly ? wikiHintEarly.subject : question;
+          const wikiHintEarly = compiledMatch && !compiledMatch.guideOnly ? relationalExpansionHint(compiledMatch) : null;
+          let analysisInput = wikiHintEarly ? question + '\nTopic: ' + wikiHintEarly.subject : question;
           if (wikiHintEarly && wikiHintEarly.exclude.length) {
             analysisInput += '\nDo not search these different senses: ' + wikiHintEarly.exclude.join('; ');
           }
-          const analysis = await analyzeQuery(analysisInput, tier);
+          const analysis = await analyzeQuery(analysisInput, tier, fresh);
           if (wikiOn && !compiledMatch) {
             const translatedEarly = (analysis.translation && analysis.translation !== analysisInput)
               ? analysis.translation : '';
             if (translatedEarly) {
-              compiledMatch = matchCompiledWiki(question, compiledPages, { extraText: translatedEarly });
+              compiledMatch = matchQuestionWiki(question, compiledPages, translatedEarly);
             }
           }
           emitGuideOnce();
           const relationalOn = relationalExpansionEnabled();
-          const wikiHint = compiledMatch ? relationalExpansionHint(compiledMatch) : null;
+          routingMatch = compiledMatch?.guideOnly ? null : compiledMatch;
+          const wikiHint = routingMatch ? relationalExpansionHint(routingMatch) : null;
           let relationalQueries = relationalOn ? (analysis.relatedQueries || []) : [];
           let subQueries = (analysis.subQueries || []).slice(0, MAX_SUB_QUERIES);
           if (wikiHint) {
@@ -2191,8 +2212,8 @@ async function handleAsk(req, res) {
           // search still runs. Docs search: English-only; skipped when empty.
           let searchQuery = engQuery || question;
           let docsQuery = engQuery || null;
-          if (compiledMatch) {
-            const compiledQ = applyCompiledQuery(engQuery || translatedQ || question, compiledMatch);
+          if (routingMatch) {
+            const compiledQ = applyCompiledQuery(engQuery || translatedQ || question, routingMatch);
             if (compiledQ) {
               searchQuery = compiledQ;
               docsQuery = compiledQ;
@@ -2214,11 +2235,11 @@ async function handleAsk(req, res) {
           const mainPromise = httpJson(`${url}/search?query=${encodeURIComponent(searchQuery)}&top_k=${mainTopK}${mainDedup}`, { timeoutMs: 120000, headers: { 'X-Trace-Id': traceId } });
           // Focused queries pin the rule sub-chunks the broad query misses,
           // and pick a source that is not drowned by commits/prs.
-          const routeQuestion = compiledMatch ? routingText(question, compiledMatch) : question;
-          const qBlob = compiledMatch ? routeQuestion : [question, translatedQ, expanded].join(' ');
+          const routeQuestion = routingMatch ? question + '\n' + routingText(question, routingMatch) : question;
+          const qBlob = routingMatch ? routeQuestion : [question, translatedQ, expanded].join(' ');
           const docsFocusQueries = selectFocusQueries(routeQuestion, { blob: qBlob, enabled: routingOn });
           const docsPromise = docsQuery
-            ? httpJson(`${url}/search?query=${encodeURIComponent(docsQuery)}&top_k=20&source=tianocore-docs`, { timeoutMs: 120000, headers: { 'X-Trace-Id': traceId } })
+            ? httpJson(`${url}/search?query=${encodeURIComponent(docsQuery)}&top_k=20&source=tianocore-docs${mainDedup}`, { timeoutMs: 120000, headers: { 'X-Trace-Id': traceId } })
               .catch(() => null)
             : Promise.resolve(null);
           const docsFocusPromises = docsFocusQueries.map(({ q: fq, source: fsrc }) =>
@@ -2286,8 +2307,8 @@ async function handleAsk(req, res) {
           // hit and no precise anchor) the historical interleave is used, so
           // relational expansion can still surface ConnectController-style
           // neighbors.
-          const wikiAnchors = compiledMatch ? sourcePathAnchors(compiledMatch) : [];
-          const wikiDown = compiledMatch ? downrankFiles(compiledMatch) : [];
+          const wikiAnchors = routingMatch ? sourcePathAnchors(routingMatch) : [];
+          const wikiDown = routingMatch ? downrankFiles(routingMatch) : [];
           const pool = mergeRetrievalPool({
             broad,
             docs: docsResults,
@@ -2324,7 +2345,7 @@ async function handleAsk(req, res) {
            question,
            results,
            focusRoutingEnabled()
-             ? protectedChunkKeys(results, docsFocusHits, question, compiledMatch ? sourcePathAnchors(compiledMatch) : [])
+             ? protectedChunkKeys(results, docsFocusHits, question, routingMatch ? sourcePathAnchors(routingMatch) : [])
              : null,
          );
          // P2: directory neighbors after pruning, so a sibling the metadata
@@ -2333,7 +2354,7 @@ async function handleAsk(req, res) {
          // chunks already in recallPool. No extra /search. A compiled-wiki
          // hit seeds that walk only from its original source files.
          try {
-           const neighborKept = compiledMatch ? neighborSeeds(results, compiledMatch) : results;
+           const neighborKept = routingMatch ? neighborSeeds(results, routingMatch) : results;
            const neigh = relationalExpansionEnabled()
              ? directoryNeighbors(neighborKept, recallPool)
              : [];
@@ -2354,7 +2375,7 @@ async function handleAsk(req, res) {
          if (results.length > 12 && tier !== 'free') {
            try {
              const reranked = await rerankResults(
-               compiledMatch ? routingText(question, compiledMatch) : question, results, 40);
+               routingMatch ? question + '\n' + routingText(question, routingMatch) : question, results, 40);
              if (reranked && reranked.length) {
                results = reranked;
                emitTrace({ traceId, stage: 'llm_rerank', durationMs: 0, queryHash: qh, status: 'ok', docs: reranked.length });
@@ -2448,7 +2469,7 @@ async function handleAsk(req, res) {
             const guardSeen = new Set();
             for (const r of [...vectorTop3, ...docsTop3]) {
               if (!r) continue;
-              const key = (r.file || '') + '|' + (r.section || '') + '|' + (r.title || '');
+              const key = r.cid;
               if (!guardSeen.has(key)) { guardSeen.add(key); guarded.push(r); }
             }
             // Complex tier gets a wider rerank window (more candidates, longer
@@ -2464,16 +2485,15 @@ async function handleAsk(req, res) {
             const seen = new Set();
             const merged = [...guarded];
             for (const r of guarded) {
-              const key = (r.file || '') + '|' + (r.section || '') + '|' + (r.title || '');
+              const key = r.cid;
               seen.add(key);
             }
             // Fill remaining slots from rerank order
             for (const r of reranked) {
               if (merged.length >= 15) break;
-              const key = (r.file || '') + '|' + (r.section || '') + '|' + (r.title || '');
-              if (!seen.has(key) && key !== '||') {
+              const key = r.cid;
+              if (key && !seen.has(key)) {
                 seen.add(key);
-                r.cid = r.cid || stableCid(r);
                 merged.push(r);
               }
             }
@@ -2485,7 +2505,8 @@ async function handleAsk(req, res) {
               queryHash: qh, status: 'ok', docs: results.length,
             });
             if (!res.writableEnded && merged && merged.length) {
-              sendSSE(res, 'results', { results: merged.slice(0, 15), daemon: url, from_cache: false, reranked: true });
+              displayOrder = merged.map(r => r.cid);
+              if (evidence.length) publishEvidence(evidence);
             }
           }).catch((e) => {
             emitTrace({
@@ -2508,7 +2529,6 @@ async function handleAsk(req, res) {
       // Both cache-hit and fresh paths converge here. Ensure a stable cid for
       // every result so the on-screen [cid] anchors always resolve.
       for (const r of results) { r.cid = r.cid || stableCid(r); }
-      sendSSE(res, 'results', { results: results.slice(0, 15), daemon: url, from_cache: fromCache });
 
       // L2b — Retrieval coverage gate. If the top evidence is too weakly
       // relevant, surface a hint so the LLM honestly declines instead of
@@ -2534,18 +2554,6 @@ async function handleAsk(req, res) {
       }
       sendSSE(res, 'phase', { step: 'llm_build', text: '构建提示词…', progress: 50, model });
       
-      const messages = buildMessages(question, results, history, prevResults, { lowCoverage: coverage.low, tier });
-      const inputChars = messages.reduce(
-        (sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
-      emitTrace({
-        traceId, stage: 'llm_prompt', durationMs: 0, queryHash: qh,
-        inputChars, systemChars: messages.systemChars,
-        ctxChars: messages.ctxChars, ctxCount: messages.ctxCount,
-      });
-      emitTrace({
-        traceId, stage: 'prev_context', durationMs: 0, queryHash: qh,
-        hasPrev: prevResults.length, prevCount: messages.prevCount || 0,
-      });
       sendSSE(res, 'phase', { step: 'llm', text: '正在生成回答…', progress: 60, model });
       
       const llmStart = Date.now();
@@ -2597,6 +2605,7 @@ async function handleAsk(req, res) {
               Object.assign(
                 { maxCtxChars: attemptCtxCaps[attempt - 1] },
                 { lowCoverage: coverage.low, tier }));
+            publishEvidence(messages.evidence);
             lastCtxChars = messages.ctxChars;
             const inputChars = messages.reduce(
               (sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0);
@@ -2759,6 +2768,7 @@ async function handleAsk(req, res) {
           maxTokens: LLM_RETRY_MAX_TOKENS,
         });
         if (fbText) {
+          publishEvidence(fbMessages.evidence);
           fullAnswer = fbText;
           tokenCount = Math.max(1, Math.ceil(fbText.length / 4));
           sendSSE(res, 'delta', { text: fbText });
@@ -2787,55 +2797,16 @@ async function handleAsk(req, res) {
         traceId, stage: 'llm_generate', durationMs: Date.now() - llmStart,
         queryHash: qh, status: 'ok', tokens: tokenCount,
       });
-      // L2c — Post-generation citation verification (structural guard). Flag any
-      // `[cXXXXXXXX]` that does not exist in this turn's retrieval set so the
-      // client can mark it as unverified; the model cannot forge a valid id.
-      const cit = validateCitations(fullAnswer, results);
-      if (cit.invalid.length) {
-        emitTrace({
-          traceId, stage: 'citation_check', durationMs: 0, queryHash: qh,
-          status: 'invalid', invalid: cit.invalid, used: cit.used.length,
-        });
-        sendSSE(res, 'citation_warn', {
-          invalid: cit.invalid,
-          note: '以下引用编号未出现在本次检索结果中，可能不可靠，请以上下文为准。',
-        });
-      } else {
-        emitTrace({
-          traceId, stage: 'citation_check', durationMs: 0, queryHash: qh,
-          status: 'ok', used: cit.used.length,
-        });
-      }
-      // L3 — Faithfulness guard (complex tier, env-disableable): a strict
-      // fact-checker pass compares factual claims against the retrieved
-      // context AFTER generation. Unsupported claims are surfaced to the
-      // client as a warning; the streamed text itself is untouched. This is
-      // the "生成后校验" layer from the RAG defense-in-depth design.
+      let cacheable = true;
+      // L3 may issue a warning and replace the draft with one revision.
+      // Failed or disputed checks are never persisted as clean cache hits.
       const L3_FAITHFULNESS_CHECK = process.env.L3_FAITHFULNESS_CHECK !== 'false';
       const L3_REVISION = process.env.L3_REVISION !== 'false';
       if (L3_FAITHFULNESS_CHECK && tier === 'complex' && fullAnswer) {
         const l3Start = Date.now();
-        // Judge context: entries the answer actually CITES first (by stable
-        // cid), then the top entries as filler — so a claim is checked against
-        // the very chunk it references, not just the top-15 blind window.
-        const citedIds = new Set(validateCitations(fullAnswer, results).used);
-        const agg = aggregateContextEnhanced(results);
-        const byCid = new Map(agg.map(r => [(r.cid || '').toLowerCase(), r]));
-        const cited = [];
-        const rest = [];
-        for (const r of agg) {
-          if (r.cid && citedIds.has(r.cid.toLowerCase())) cited.push(r);
-          else rest.push(r);
-        }
-        const l3Entries = [...cited, ...rest].slice(0, 15);
-        const l3Ctx = l3Entries
-          .map((r, i) => {
-            // Cited entries get their full body (the claim's own evidence);
-            // filler entries keep a shorter window.
-            const cap = i < cited.length ? 3000 : 1200;
-            return `[${r.title || r.section || 'doc'}] ${String(r.body || '').slice(0, cap)}`;
-          })
-          .join('\n');
+        // The judge sees the same evidence and citation IDs as the writer.
+        const l3Ctx = evidence.map(r =>
+          '[' + r.cid + '] ' + localRef(r) + '\n' + r.content).join('\n\n');
         const l3Text = await llmComplete([
           {
             role: 'system',
@@ -2843,11 +2814,17 @@ async function handleAsk(req, res) {
           },
           {
             role: 'user',
-            content: `Question: ${question}\n\nContext:\n${l3Ctx}\n\nAnswer:\n${fullAnswer.slice(0, 6000)}`,
+            content: `Question: ${question}\n\nContext:\n${l3Ctx}\n\nAnswer:\n${fullAnswer}`,
           },
         ], { timeoutMs: 25000, maxTokens: 500 });
-        let unsupported = parseUnsupportedClaims(l3Text);
-        if (unsupported.length) {
+        const unsupported = parseUnsupportedClaims(l3Text);
+        if (unsupported === null) {
+          cacheable = false;
+          emitTrace({ traceId, stage: 'faithfulness_check', durationMs: Date.now() - l3Start,
+            queryHash: qh, status: 'error' });
+          sendSSE(res, 'faithfulness_warn', { claims: [], note: '本次事实核验未完成，请核对引用原文。' });
+        } else if (unsupported.length) {
+          cacheable = false;
           emitTrace({
             traceId, stage: 'faithfulness_check', durationMs: Date.now() - l3Start,
             queryHash: qh, status: 'unsupported', count: unsupported.length,
@@ -2870,20 +2847,12 @@ async function handleAsk(req, res) {
               },
               {
                 role: 'user',
-                content: `Question: ${question}\n\nContext:\n${l3Ctx}\n\nCurrent answer:\n${fullAnswer.slice(0, 6000)}\n\nClaims to revise (unsupported by context):\n${unsupported.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
+                content: `Question: ${question}\n\nContext:\n${l3Ctx}\n\nCurrent answer:\n${fullAnswer}\n\nClaims to revise (unsupported by context):\n${unsupported.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
               },
             ], { timeoutMs: 30000, maxTokens: 3000 });
             if (revText && revText.length > fullAnswer.length * 0.5) {
               fullAnswer = revText;
               tokenCount = Math.max(tokenCount, Math.ceil(revText.length / 4));
-              // Re-verify citations on the revised answer (L2c).
-              const cit2 = validateCitations(fullAnswer, results);
-              if (cit2.invalid.length) {
-                sendSSE(res, 'citation_warn', {
-                  invalid: cit2.invalid,
-                  note: '修订后仍有以下引用编号未出现在本次检索结果中，请以上下文为准。',
-                });
-              }
               sendSSE(res, 'answer_revision', { answer: fullAnswer });
               emitTrace({
                 traceId, stage: 'answer_revision', durationMs: Date.now() - revStart,
@@ -2911,12 +2880,15 @@ async function handleAsk(req, res) {
       // sees the clean text. Degenerate answers are never cached (caching poison
       // would make every future ask return the broken answer).
       if (isDegenerate(fullAnswer)) {
+        cacheable = false;
         emitTrace({ traceId, stage: 'answer_degenerate', durationMs: 0, queryHash: qh, status: 'retry', tokens: tokenCount });
         const savedFp = process.env.LLM_FREQUENCY_PENALTY;
         let retryText = '';
+        let retryEvidence;
         try {
           process.env.LLM_FREQUENCY_PENALTY = '2.0';
           const retryMessages = buildMessages(question, results, history, prevResults, { lowCoverage: coverage.low, tier });
+          retryEvidence = retryMessages.evidence;
           await raceLlmOnce(retryMessages, {
             onDelta: (t) => { retryText += t; },
             timeoutMs: LLM_STREAM_TIMEOUT_MS,
@@ -2929,20 +2901,32 @@ async function handleAsk(req, res) {
           process.env.LLM_FREQUENCY_PENALTY = savedFp;
         }
         if (retryText && !isDegenerate(retryText)) {
+          publishEvidence(retryEvidence);
           fullAnswer = retryText;
         } else {
           fullAnswer = truncateDegenerate(fullAnswer);
         }
         sendSSE(res, 'answer_revision', { answer: fullAnswer });
       }
-      // Cache standalone questions even when the UI sends history/prevResults
-      // (it always does, from localStorage). Follow-ups stay uncached because
-      // the answer depends on the previous turn. fresh:true skipped the lookup
-      // above but still refreshes this entry.
-      if (!isFollowUpQuestion(question) && fullAnswer && !isDegenerate(fullAnswer)) {
+      // Check the final version only, after revision and repetition recovery.
+      const cit = validateCitations(fullAnswer, evidence);
+      emitTrace({
+        traceId, stage: 'citation_check', durationMs: 0, queryHash: qh,
+        status: cit.invalid.length ? 'invalid' : (cit.used.length ? 'ok' : 'uncited'),
+        invalid: cit.invalid, used: cit.used.length,
+      });
+      if (cit.invalid.length) {
+        sendSSE(res, 'citation_warn', {
+          invalid: cit.invalid,
+          note: '以下编号未出现在生成回答所用的证据中，无法核对。',
+        });
+      }
+      // History is private to this turn. Never replay its evidence globally.
+      if (cacheable && cit.used.length && !cit.invalid.length && !history.length && !prevResults.length &&
+          !followUp && fullAnswer && !isDegenerate(fullAnswer)) {
         await storeAnswerCache(question, model, stampCacheMeta({
           answer: fullAnswer,
-          results: results.slice(0, 10),
+          results: evidence,
           tokens: tokenCount,
           model,
         }, compiledMatch, { enabled: wikiOn }), url);

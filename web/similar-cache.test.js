@@ -115,12 +115,12 @@ test('semantic tier reuses a near embedding and rejects a weak one', () => {
   const { c } = cache({ semanticThreshold: 0.93 });
   const entry = c.store('什么是 PCD', 'glm', { answer: 'pcd', results: [], tokens: 2 });
   c.attachEmbedding(entry, [1, 0, 0]);
-  const hit = c.bestSemantic([0.96, 0.28, 0], 'glm');
+  const hit = c.bestSemantic([0.96, 0.28, 0], 'glm', 'PCD 是什么');
   assert.ok(hit);
   assert.equal(hit.entry.answer, 'pcd');
   assert.ok(hit.similarity > 0.93);
-  assert.equal(c.bestSemantic([0.5, 0.5, 0.7071], 'glm'), null);
-  assert.equal(c.bestSemantic([1, 0, 0], 'other-model'), null);
+  assert.equal(c.bestSemantic([0.5, 0.5, 0.7071], 'glm', 'PCD 是什么'), null);
+  assert.equal(c.bestSemantic([1, 0, 0], 'other-model', 'PCD 是什么'), null);
 });
 
 test('SIMILAR_CACHE can disable the lexical tier without dropping exact hits', () => {

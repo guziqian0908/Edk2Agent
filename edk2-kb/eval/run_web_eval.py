@@ -68,7 +68,7 @@ JUDGE_PROMPT = """You are a strict, fair grader of an EDK2 RAG assistant answer.
 Question:
 {question}
 
-Retrieved context titles/sections the assistant was allowed to use:
+Evidence with citation IDs. Check each claim against the text it cites:
 {context}
 
 Answer to grade:
@@ -108,7 +108,7 @@ def load_env() -> Dict[str, str]:
 
 def ask_web(base_url: str, question: str,
             timeout: int = 240) -> Tuple[str, List[Dict], Dict[str, List], str]:
-    payload = json.dumps({"question": question}).encode("utf-8")
+    payload = json.dumps({"question": question, "fresh": True}).encode("utf-8")
     req = urllib.request.Request(
         base_url + "/api/ask", data=payload,
         headers={"Content-Type": "application/json; charset=utf-8"})
@@ -129,6 +129,10 @@ def ask_web(base_url: str, question: str,
             continue
         if typ == "delta":
             answer += d.get("text", "")
+        elif typ == "answer_revision" and d.get("answer"):
+            answer = d["answer"]
+        elif typ == "error":
+            raise RuntimeError(d.get("error") or "Web generation failed")
         elif typ == "results":
             results = d.get("results", [])
         elif typ == "citation_warn":
@@ -233,11 +237,10 @@ def judge_answer(env: Dict[str, str], question: str,
 def judge_once(env: Dict[str, str], question: str,
                results: List[Dict], answer: str) -> Dict[str, Any]:
     ctx = "\n".join(
-        f"[{i + 1}] {r.get('title') or r.get('file') or '?'} "
-        f"{r.get('section') or ''}"
-        for i, r in enumerate(results[:15]))
-    prompt = JUDGE_PROMPT.format(question=question, context=ctx,
-                                 answer=answer[:6000])
+        f"[{r.get('cid') or i + 1}] {r.get('file') or r.get('title') or '?'} "
+        f"{r.get('section') or ''}\n{r.get('content') or r.get('snippet') or ''}"
+        for i, r in enumerate(results))
+    prompt = JUDGE_PROMPT.format(question=question, context=ctx, answer=answer)
     text = llm(env, prompt)
     return parse_judge_json(text)
 

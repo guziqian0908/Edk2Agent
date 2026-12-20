@@ -379,10 +379,13 @@ function sourcePathAnchors(match) {
   return sourceFileSet(match).map((f) => f.toLowerCase());
 }
 
-function matchCompiledWiki(question, pages, opts = {}) {
+// Keyword expansion is for recall only. It may introduce other entities.
+// Separate CJK and Latin text so "什么是PPI" works without expansion.
+function matchCompiledWiki(question, pages) {
   const list = Array.isArray(pages) ? pages : [];
-  const extra = opts && opts.extraText ? String(opts.extraText) : '';
-  const queryNorm = normalizePhrase([question, extra].filter(Boolean).join('\n'));
+  const queryNorm = normalizePhrase(String(question || '')
+    .replace(/([\u3400-\u9fff])([A-Za-z])/g, '$1 $2')
+    .replace(/([A-Za-z])([\u3400-\u9fff])/g, '$1 $2'));
   if (!queryNorm || !list.length) return null;
   const hits = [];
   for (const page of list) {
@@ -404,7 +407,13 @@ function matchCompiledWiki(question, pages, opts = {}) {
   const winners = hits.filter((h) => h.length === longest);
   if (winners.length !== 1) return null;
   const page = winners[0].page;
+  // A guide can describe the distinction, but must never remove an
+  // explicitly requested side from the retrieval plan.
+  const guideOnly = hits.length > 1 || (page.distinguishes_from || []).some((other) =>
+    [other.canonical, ...(other.aliases || [])].some((name) =>
+      name && phraseHit(queryNorm, normalizePhrase(name))));
   return {
+    guideOnly,
     id: page.id,
     title: page.title,
     topic: page.topic,
@@ -431,6 +440,16 @@ function matchCompiledWiki(question, pages, opts = {}) {
   };
 }
 
+// A one-page hint can suppress the second half of a comparison. Use
+// normal multi-query retrieval when the user explicitly names both sides.
+function matchQuestionWiki(question, pages, translation = '') {
+  const explicit = matchCompiledWiki(question, pages);
+  if (explicit || !translation || /[a-z]/i.test(question)) return explicit;
+  // Never break a tie between explicit Chinese aliases via translation.
+  if (!Array.isArray(pages) || pages.some(page => matchCompiledWiki(question, [page]))) return null;
+  return matchCompiledWiki(translation, pages);
+}
+
 function sameFileSet(a, b) {
   const norm = (f) => String(f || '').replace(/\\/g, '/').trim().toLowerCase();
   const left = [...new Set((a || []).map(norm).filter(Boolean))].sort();
@@ -441,7 +460,8 @@ function sameFileSet(a, b) {
 
 function cacheReplayAllowed(entry, match, opts = {}) {
   const enabled = opts.enabled != null ? !!opts.enabled : compiledWikiEnabled(opts.env);
-  if (!enabled || !match) return true;
+  if (!enabled) return true;
+  if (!match) return !entry?.compiledId;
   if (!entry || entry.compiledId == null || entry.compiledFiles == null) return false;
   if (String(entry.compiledId) !== String(match.id)) return false;
   return sameFileSet(entry.compiledFiles, sourceFileSet(match));
@@ -591,6 +611,7 @@ module.exports = {
   loadCompiledWiki,
   pageFromMarkdown,
   matchCompiledWiki,
+  matchQuestionWiki,
   sourceFileSet,
   sourcePathAnchors,
   downrankFiles,
