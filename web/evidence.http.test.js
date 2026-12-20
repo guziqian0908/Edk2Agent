@@ -21,6 +21,7 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
     if (url.pathname === '/health') return json({ ready: true });
     if (url.pathname === '/search') {
       searches++;
+      if (mode === 'empty') return json({ results: [] });
       if (mode === 'coverage') {
         const params = Object.fromEntries(url.searchParams);
         calls.push(params);
@@ -55,9 +56,22 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
       prompt = user;
       if (mode === 'fallback') return res.end('data: [DONE]\n\n');
       const cite = mode === 'revision' ? 'cdeadbeef' : mode === 'invalid' ? 'cfeedface' : ids(prompt).at(-1);
-      const answer = 'Evidence answer [' + cite + ']';
+      const answer = (mode === 'coverage' ? 'OpenProtocol and LocateHandleBuffer' :
+        mode === 'loop' && data.frequency_penalty !== 2 ? 'Repeated claim in a long paragraph!'.repeat(6) :
+        'Evidence answer') + ' [' + cite + ']';
       const part = { choices: [{ delta: { content: answer }, finish_reason: 'stop' }] };
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (mode === 'private') {
+        for (const delta of [{ reasoning_content: 'hidden' }, { content: '<thi' },
+          { content: 'nk>hidden</th' }, { content: 'ink>' }]) {
+          res.write('data: ' + JSON.stringify({ choices: [{ delta }] }) + '\n\n');
+        }
+      }
+      if (mode === 'interrupted') {
+        delete part.choices[0].finish_reason;
+        res.end('data: ' + JSON.stringify(part) + '\n\n');
+        return;
+      }
       // Give the concurrent display reranker time to publish.
       setTimeout(() => res.end('data: ' + JSON.stringify(part) + '\n\ndata: [DONE]\n\n'), 30);
       return;
@@ -69,9 +83,17 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
     if (sys.includes('strict fact-checker')) {
       if (mode === 'malformed') return complete('unparseable');
       judgment = user;
-      return complete(mode === 'revision' ? '{"unsupported":["draft"]}' : '{"unsupported":[]}');
+      const { answer, previous } = JSON.parse(user);
+      const checked = [...new Set([...answer.matchAll(/\[(c[a-f0-9]{8})\]/g)].map(m => m[1]))];
+      if (mode === 'recheck-fail' && previous) return complete('{}');
+      const badDraft = ['revision', 'recheck-fail', 'regression'].includes(mode) && !previous;
+      return complete(JSON.stringify({ checked, unsupported: badDraft ? ['draft'] : [],
+        missing: mode === 'regression' && previous ? ['second step'] : [], uncited: [], misattributed: [] }));
     }
-    if (sys.includes('revising')) return complete('Corrected evidence answer [' + ids(prompt).at(-1) + ']');
+    if (sys.includes('revising')) {
+      if (mode === 'invalid') return complete('Another invalid reference [cdeadbeef]');
+      return complete('Corrected evidence answer [' + ids(prompt).at(-1) + ']');
+    }
     if (sys.includes('reranker')) return complete('[0,1,2]');
     analyses++;
     return complete('{"translation":"sample test","sub_queries":[]}');
@@ -125,6 +147,7 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   const count = searches;
   const cached = await ask();
   assert.equal(cached('done')[0].cache_match, 'exact');
+  assert.equal(cached('done')[0].quality.status, 'checked');
   assert.equal(searches, count);
   assert.deepEqual(cached('results')[0].results, evidence);
 
@@ -134,6 +157,10 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.ok(searches > count && analyses > before);
   assert.match(fixed('answer_revision')[0].answer, /Corrected/);
   assert.deepEqual(fixed('citation_warn'), []);
+  assert.equal(fixed('done')[0].quality.checks, 2);
+  assert.equal(fixed('done')[0].quality.revision, 'accepted');
+  assert.match(JSON.parse(judgment).answer, /Corrected/);
+  assert.deepEqual(fixed('faithfulness_warn'), []);
   assert.deepEqual(fixed('done')[0].unverifiedCitations, []);
 
   mode = 'invalid';
@@ -160,6 +187,41 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.deepEqual(history('citation_warn'), []);
   assert.equal(answerCache.getExact(follow, 'local-test'), null);
 
+  for (const scenario of ['recheck-fail', 'regression']) {
+    mode = scenario;
+    const q = '为什么需要这一步 ' + scenario + '？';
+    const rejected = await ask({ question: q, fresh: true });
+    assert.deepEqual(rejected('answer_revision'), []);
+    assert.equal(rejected('done')[0].quality.status, 'flagged');
+    assert.equal(rejected('done')[0].quality.revision, scenario === 'regression' ? 'rejected' : 'unverified');
+    assert.match(rejected('faithfulness_warn')[0].note, /保留原答/);
+    assert.equal(answerCache.getExact(q, 'local-test'), null);
+  }
+
+  mode = 'interrupted';
+  const partial = await ask({ question: '为什么回答中断？', fresh: true });
+  assert.equal(partial('done')[0].quality.status, 'incomplete');
+  assert.match(partial('faithfulness_warn')[0].note, /截断/);
+  assert.equal(answerCache.getExact('为什么回答中断？', 'local-test'), null);
+
+  mode = 'private';
+  const safe = await ask({ question: '为什么分段返回？', fresh: true });
+  assert.doesNotMatch(safe('delta').map(r => r.text).join(''), /hidden|think/);
+  assert.doesNotMatch(judgment, /hidden|think/);
+
+  mode = 'loop';
+  const recovered = await ask({ question: '为什么发生重复？', fresh: true });
+  assert.match(recovered('answer_revision')[0].answer, /Evidence answer/);
+  assert.equal(JSON.parse(judgment).answer, recovered('answer_revision')[0].answer);
+  assert.equal(answerCache.getExact('为什么发生重复？', 'local-test'), null);
+
+  mode = 'empty';
+  const lastPrompt = prompt;
+  const empty = await ask({ question: '为什么这个问题缺少证据？', fresh: true });
+  assert.equal(empty('done')[0].quality.status, 'no_evidence');
+  assert.match(empty('delta')[0].text, /未找到可引用/);
+  assert.equal(prompt, lastPrompt);
+
   mode = 'coverage';
   process.env.FOCUS_TOPIC_ROUTING = 'true';
   const multi = 'UEFI 规范中 OpenProtocol 与 LocateHandleBuffer 有哪些区别？';
@@ -173,7 +235,9 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.match(prompt, /OpenProtocol reference text/);
   assert.match(prompt, /LocateHandleBuffer reference text/);
   assert.deepEqual(packed.map(r => r.cid).sort(), ids(prompt).sort());
-  assert.ok(!prompt.includes('以下检索项未检测到直接匹配的证据'));
+  assert.match(prompt, /原问词项/);
+  assert.ok(!prompt.includes('未直接命中'));
+  assert.equal(covered('done')[0].quality.counts.missing, 0);
 
   // History bypasses the whole-answer cache, but can reuse the retrieval plan.
   const callCount = calls.length;

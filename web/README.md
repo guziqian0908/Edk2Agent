@@ -73,8 +73,8 @@ node server.js
 | `RERANK_CANDIDATES_COMPLEX` | `24` | complex 档送入重排器的候选数 |
 | `RERANK_SNIPPET_CHARS_COMPLEX` | `1200` | complex 档每个候选送入重排器的文本长度 |
 | `RERANK_SPAWN_COOLDOWN_MS` | `300000` | 重排服务自动拉起冷却时间（毫秒） |
-| `L3_FAITHFULNESS_CHECK` | 开 | 设为 `false` 关闭 complex 档生成后忠实度校验（LLM-judge） |
-| `L3_REVISION` | 开 | 设为 `false` 关闭批评-修订循环（被标记断言按上下文改写并替换回答） |
+| `L3_FAITHFULNESS_CHECK` | 开 | 设为 `false` 关闭生成后模型核验，保留本地检查 |
+| `L3_REVISION` | 开 | 设为 `false` 关闭自动修订，仍显示核验发现的问题 |
 | `ANSWER_CACHE_MAX` | `300` | 答案缓存 LRU 条数 |
 | `ANSWER_CACHE_TTL_MS` | `1800000` | 答案缓存 TTL（默认 30 分钟） |
 | `SIMILAR_CACHE` | 开 | 设为 `false` 关闭词面相似问法匹配（仍保留完全相同问题的命中） |
@@ -85,6 +85,26 @@ node server.js
 | `COMPILED_WIKI` | 开 | 设为 `false` / `0` / `off` / `no` 关闭 `edk2-kb/compiled-wiki/pages` 消歧；关闭后缓存不再要求 page id 与 source_paths |
 | `FOCUS_QUERY_CAP` | `36` | 单题聚焦查询条数上限 |
 | `RELATIONAL_QUERY_EXPANSION` | 开 | 设为 `false` 回退：翻译不再附带关联概念查询，也不再按 SUMMARY.md 补目录邻居。聚焦主题路由不受影响 |
+
+## 回答质量与修订
+
+生成时，每一项检索线索仅关联本次真正装入提示词的段落。检索线索用于定位原文，不会自动变成必答问题。若窗口内没有正文，Web 直接说明缺少证据，不调用回答模型。
+
+本地检查会核对引用编号、没有就近引用的技术断言，以及引文本身是否出现了相关符号、十六进制值、版本和带单位的数值。规则可能对同义表达或单位换算产生误报。字面命中也不能证明语义正确。
+
+开启模型核验时，复杂问题、低相关度回答、包含技术细节或触发本地告警的回答会调用一次核验模型。核验时逐项检查所引段落、版本、否定条件和遗漏的子问题。有问题时最多修订一次。候选稿先通过本地检查，再由模型复核。只有复核通过才发送 `answer_revision`，否则保留原答与告警。初审、修订和复核的请求超时分别为 25、30 和 25 秒，最多新增三次模型调用。
+
+SSE 的 `done.quality` 包含检查状态、修订结果和核验次数。状态 `local` 表示仅作本地检查，`checked` 表示模型核验通过，`flagged` 表示仍有待核实项，`unavailable` 表示核验失败，`incomplete` 表示回答可能不完整，`no_evidence` 表示没有可用正文。告警、核验失败和未完整生成的答复不会写入整答缓存。关闭模型核验时不会自动修改答案。
+
+在仓库根目录运行离线回归，无需模型密钥。
+
+```sh
+node --test web/*.test.js
+python -m unittest discover -s edk2-kb/eval -p "test_*.py"
+node edk2-kb/eval/check_citation_pairs.js
+```
+
+最后一项从历史回答的证据中抽取技术词项，分别构造正确引用、编号存在但正文不匹配的引用和无引用样本。只测字面匹配能力。真实模型的回答完整性和忠实度需要配置服务后运行 `python edk2-kb/eval/run_web_eval.py --gate`。评分票数不足、回答流不完整或评分结构异常会使验收失败。
 
 ## 聚焦查询与数据源路由
 

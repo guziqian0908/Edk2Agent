@@ -814,6 +814,11 @@ function renderTurnMeta(div, d, opts) {
     if (d.model) s += ' · ' + d.model;
     parts.push(s);
   }
+  if (d?.quality?.status === 'checked') {
+    parts.push(d.quality.revision === 'accepted' ? '修订稿已通过模型复核' : '已通过模型核对');
+  } else if (d?.quality?.status === 'no_evidence') {
+    parts.push('未找到可引用正文');
+  }
   if (opts && opts.verified) parts.push('引用编号可定位');
   div.innerHTML = parts.map((p, i) => (i && opts && opts.verified && i === parts.length - 1) ? '<b>' + esc(p) + '</b>' : esc(p)).join(' · ');
 }
@@ -961,7 +966,7 @@ async function ask(question) {
         } else if (type === 'answer_revision') {
           if (d.answer) {
             answerText = d.answer;
-            faithWarnHtml = '<div class="banner faith">回答已修订，请对照原文核实修改内容。</div>';
+            faithWarnHtml = '';
           }
         } else if (type === 'citation_warn') {
           warnBoxes.push('<div class="banner citewarn"><span class="label">引用告警</span><div>' +
