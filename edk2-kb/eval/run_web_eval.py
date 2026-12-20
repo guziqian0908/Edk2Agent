@@ -158,7 +158,7 @@ def ask_web(base_url: str, question: str,
                 if first_ms is None and d.get("text", "").strip():
                     first_ms = round((time.monotonic() - started) * 1000)
                 answer += d.get("text", "")
-            elif typ == "answer_revision" and d.get("answer"):
+            elif typ == "answer_revision" and isinstance(d.get("answer"), str):
                 revisions.append(answer)
                 answer = d["answer"]
                 warns = {"citation": [], "faithfulness": []}
@@ -236,6 +236,13 @@ def llm(env: Dict[str, str], system: str,
         score = {"type": "integer", "minimum": 1, "maximum": 5}
         findings = {"type": "array", "items": {"type": "string"}, "maxItems": 4}
         fields = dict(faithfulness=score, relevancy=score, hallucinations=findings, missing=findings)
+        if env.get("JUDGE_ANCHORED"):
+            for key, origin in (("hallucinations", "answer_quote"), ("missing", "question_quote")):
+                fields[key] = {"type": "array", "maxItems": 4, "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": [origin, "reason"],
+                    "properties": {origin: {"type": "string", "minLength": 2},
+                                   "reason": {"type": "string", "minLength": 3}}}}
         body["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": "answer_grade", "strict": True,
@@ -299,6 +306,49 @@ def complete_run(rows):
                               for r in rows)
 
 
+# Opt-in so the legacy rubric stays available for matched comparisons.
+ANCHORED_RULES = """
+Before scoring, locate each criticism. Do not attribute statements from the
+evidence to the answer. A missing step is not a hallucination. Do not demand
+details the user did not request. A refusal without a guessed value is not
+a fabricated value. Check whether the answer reverses a prohibition.
+Only identify an actual factual assertion contradicted by or absent from
+its cited source. Do not penalize a refusal for not guessing an absent value.
+If faithfulness is 5, hallucinations must be []. If relevancy is 5, missing
+must be []. Do not fill the arrays just because the schema includes them.
+Use a short exact contiguous quote without added punctuation. Preserve
+the original language. Each reason must explain a concrete error.
+Return only JSON with faithfulness and relevancy as integers from 1 to 5.
+hallucinations: [] or objects containing answer_quote (from ANSWER ONLY,
+never from the question or evidence) and reason.
+missing: [] or objects containing question_quote (from QUESTION ONLY)
+and reason. Include only requests genuinely left unanswered.
+"""
+
+
+def parse_located_grade(text):
+    """Keep quote provenance explicit on the wire, preserve report compatibility."""
+    try:
+        data = json.loads(text)
+        for key, origin in (("hallucinations", "answer_quote"), ("missing", "question_quote")):
+            findings = data[key]
+            if not isinstance(findings, list) or len(findings) > 4:
+                raise ValueError
+            data[key] = []
+            for item in findings:
+                quote, reason = item[origin], item["reason"]
+                if not isinstance(quote, str) or not isinstance(reason, str):
+                    raise ValueError
+                data[key].append(quote.strip() + " || " + reason.strip())
+        grade = parse_judge_json(json.dumps(data))
+        if not grade.get("error"):
+            for key in ("hallucinations", "missing"):
+                grade[key] = data[key]
+        return grade
+    except (ValueError, TypeError, KeyError):
+        return {"error": "invalid anchored grade"}
+
+
 def judge_once(env: Dict[str, str], question: str,
                results: List[Dict], answer: str) -> Dict[str, Any]:
     ctx = "\n".join(
@@ -306,6 +356,11 @@ def judge_once(env: Dict[str, str], question: str,
         f"{r.get('section') or ''}\n{r.get('content') or r.get('snippet') or ''}"
         for i, r in enumerate(results))
     prompt = JUDGE_PROMPT.format(question=question, context=ctx, answer=answer)
+    if env.get("JUDGE_ANCHORED"):
+        # Drop the legacy string-array example before substituting any data.
+        prompt = JUDGE_PROMPT.split("Return ONLY a JSON object:")[0].format(
+            question=question, context=ctx, answer=answer) + ANCHORED_RULES
+        return parse_located_grade(llm(env, prompt, max_tokens=1200))
     text = llm(env, prompt)
     return parse_judge_json(text)
 

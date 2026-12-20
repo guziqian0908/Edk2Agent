@@ -38,6 +38,16 @@ function evidenceNeeds(question, subQueries = []) {
       ? 'uefi-specs' : format ? 'tianocore-docs' : preferred;
     add(term, term + hint, src, [term.toLowerCase()], true);
   }
+  // A dispatch table listing multiple methods cannot explain which one
+  // to choose. Request separate normative summaries when comparing APIs.
+  const methods = [...new Set((question.match(/\b(?:LocateHandleBuffer|LocateProtocol|OpenProtocol|HandleProtocol)\b/gi) || [])
+    .map(s => s.toLowerCase()))];
+  if (methods.length > 1) {
+    for (const method of methods) {
+      const need = needs.get(method);
+      if (need) Object.assign(need, { source: 'uefi-specs', summary: true });
+    }
+  }
   // C accessors are a distinct requirement from file format syntax.
   if (/\bPCDs?\b/i.test(question) && /\bC\s*(?:代码|code\b|source\b)|\bPcdLib\b/i.test(question)) {
     const q = 'PcdGet32 PcdGet8 PcdGetBool FixedPcdGet32 PcdLib';
@@ -78,6 +88,11 @@ function relevance(need, r) {
   const body = (r.content || r.snippet || '').replace(/^(?:File|Repo|Title|URL|Chunk|Position|Source|Filename|Path):[^\n]*/gmi, '');
   if (!body.trim() || (isNoiseChunk(r) && r.source !== need.source)) return 0;
   const head = [r.section, r.title].filter(Boolean).join(' ');
+  // Prefer a focused summary over a dispatch table. Retain single-method
+  // pages in smaller indexes that have no UEFI RST headings.
+  if (need.summary && !contains((r.file || '').split('/').pop(), need.label) &&
+      (!contains(r.section || '', need.label) ||
+       !/\*\*Summary\*\*\s+\S/i.test(body) || r.source !== need.source)) return 0;
   const matches = need.tokens.filter(t => contains(head + ' ' + body, t));
   if (matches.length < (need.minMatches ?? Math.ceil(need.tokens.length * .6))) return 0;
   const heading = matches.filter(t => contains(head, t)).length;

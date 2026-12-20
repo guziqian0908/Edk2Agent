@@ -88,6 +88,14 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (mode === 'live-loop' && data.frequency_penalty !== 2) {
+        delete part.choices[0].finish_reason;
+        part.choices[0].delta.content = 'A repeated line with redundant content.\n'.repeat(12);
+        res.write('data: ' + JSON.stringify(part) + '\n\n');
+        const timer = setTimeout(() => res.end('data: [DONE]\n\n'), 3000);
+        res.on('close', () => clearTimeout(timer));
+        return;
+      }
       if (mode === 'private') {
         for (const delta of [{ reasoning_content: 'hidden' }, { content: '<thi' },
           { content: 'nk>hidden</th' }, { content: 'ink>' }]) {
@@ -269,6 +277,11 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.equal(JSON.parse(judgment).answer, recovered('answer_revision')[0].answer);
   assert.equal(answerCache.getExact('为什么发生重复？', 'local-test'), null);
 
+  mode = 'live-loop';
+  const looping = await ask({ question: '为什么持续输出重复行？', fresh: true });
+  assert.match(looping('answer_revision')[0].answer, /Evidence answer/);
+  assert.equal(answerCache.getExact('为什么持续输出重复行？', 'local-test'), null);
+
   for (const state of ['guard', 'guard-empty']) {
     mode = state;
     const q = 'Can a binary only module use FixedPcd?';
@@ -277,8 +290,15 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
     assert.equal(done.quality.status, state === 'guard' ? 'guarded' : 'blocked');
     assert.equal(done.quality.revision, 'intercepted');
     assert.equal(protectedTurn('answer_revision').length, 0);
-    assert.equal(protectedTurn('delta').length, 1);
-    assert.doesNotMatch(protectedTurn('delta')[0].text, /INVALID_DRAFT/);
+    const parts = protectedTurn('delta');
+    assert.equal(parts.length, state === 'guard' ? 2 : 1);
+    assert.equal(!!parts[0].verified, state === 'guard');
+    assert.doesNotMatch(parts.map(p => p.text).join(''), /INVALID_DRAFT/);
+    if (state === 'guard') {
+      assert.ok(done.quality.leadRetained);
+      assert.match(parts[0].text, /must not contain.*\[c[0-9a-f]+\]/);
+      assert.doesNotMatch(parts[1].text, /must not contain/);
+    }
     assert.equal(answerCache.getExact(q, 'local-test'), null);
     if (state === 'guard') assert.match(protectedTurn('delta')[0].text, /must not contain/);
   }

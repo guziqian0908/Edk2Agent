@@ -1226,6 +1226,45 @@ class SearchEngine:
             self._fts_conn = None
             self._fts_available = False
 
+    def _chapter_matches(self, query):
+        """Recover explicitly named manual chapters even outside the BM25 cut.
+
+        Filenames are stable across corpus rebuilds. Only consider an exact
+        numbered title or a named section within one file specification.
+        A generic mention of a format alone is not a chapter request.
+        """
+        tokens = re.findall(r"[a-z0-9]+", query.lower())
+        numbered = len(tokens) > 1 and tokens[0].isdigit()
+        formats = set(tokens) & {"inf", "dec", "dsc", "fdf"}
+        scopes = set(re.findall(r"\[([a-z][a-z0-9_]*)\]", query.lower()))
+        if "pcd" in tokens and ("section" in tokens or "sections" in tokens):
+            scopes.add("pcd")
+        if not numbered and (len(formats) != 1 or not scopes):
+            return []
+        if not hasattr(self, "_chapter_index"):
+            index = {}
+            for pid, meta in enumerate(self._documents):
+                if meta.get("source") != "tianocore-docs":
+                    continue
+                path = meta.get("file", "").lower().replace("\\", "/")
+                if not path.endswith(".md") or path in index:
+                    continue
+                words = re.findall(r"[a-z0-9]+", path.split("/")[-1][:-3])
+                index[path] = (pid, words)
+            self._chapter_index = index
+        spec = next(iter(formats), "") + "specification/"
+        matches = []
+        for path, (pid, words) in self._chapter_index.items():
+            if numbered:
+                if tokens == words:
+                    matches.append(pid)
+            elif (spec in path and
+                  ("section" in words or "sections" in words) and
+                  any(term in words or (term in ("pcd", "pcds") and "pcd" in words)
+                      for term in scopes)):
+                matches.append(pid)
+        return matches[:4]
+
     def _search_bm25(self, query: str, top_k: int,
                      source_filter: Optional[str]) -> List[Dict[str, Any]]:
         """Keyword search against the SQLite FTS5 index (BM25 ranking).
@@ -1273,6 +1312,17 @@ class SearchEngine:
                     best[pid] = min(best.get(pid, 0.0), float(rank))
 
         ordered = sorted(best.items(), key=lambda kv: kv[1])[:top_k]
+        if source_filter in (None, "", "tianocore-docs") and top_k > 0:
+            # Keep the strongest passage from the chapter if already retrieved.
+            chapters = self._chapter_matches(query) if getattr(self, "_documents", None) else []
+            if chapters:
+                by_path = {}
+                for pid, score in ordered:
+                    by_path.setdefault(self._documents[pid].get("file"), (pid, score))
+                promoted = [by_path.get(self._documents[pid]["file"], (pid, 0))
+                            for pid in chapters]
+                selected = {pid for pid, _ in promoted}
+                ordered = (promoted + [r for r in ordered if r[0] not in selected])[:top_k]
         return self._lexical_rows(ordered)
 
     def _search_symbols(self, query, limit, source_filter):
@@ -1315,6 +1365,8 @@ class SearchEngine:
             ("ModuleWriteGuide/", "PCD access functions", "PcdGet32"),
             ("ModuleWriteGuide/", "Example: Package.dec", "TokenNumber"),
             ("InfSpecification/", "3.8 PCD Sections > Examples", "[FixedPcd]"),
+            ("ModuleWriteGuide/", "Dynamic PCD", "Dynamic type PCDs must be configured"),
+            ("ModuleWriteGuide/", "Appendix A Dynamic PCD", "produced and consumed by drivers"),
         ]
         hits = {}
         for pid, meta in enumerate(self._documents):
@@ -1598,6 +1650,7 @@ class SearchEngine:
         if doc_index.exists():
             with open(doc_index, 'r', encoding='utf-8') as f:
                 self._documents = json.load(f)
+                self.__dict__.pop("_chapter_index", None)
                 self._source_files = {}
                 for doc in self._documents:
                     if doc.get("file"):

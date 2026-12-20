@@ -32,6 +32,15 @@ class Capture(unittest.TestCase):
         self.assertEqual(measurements['elapsed_ms'], 3000)
         self.assertEqual(measurements['search_calls'], 2)
 
+    def test_empty_revision_clears_a_lead_on_a_smaller_retry(self):
+        metrics = {}
+        answer, _, _, _ = self.ask([
+            ('delta', {'text': 'Earlier evidence', 'verified': True}),
+            ('answer_revision', {'answer': ''}),
+            ('delta', {'text': 'Final'}), ('done', {})], metrics)
+        self.assertEqual(answer, 'Final')
+        self.assertEqual(metrics['drafts'], ['Earlier evidence'])
+
     def test_cache_replay_is_not_a_live_answer(self):
         with self.assertRaisesRegex(RuntimeError, 'cache'):
             self.ask([('delta', {'text': 'answer'}), ('done', {'from_cache': True})], {})

@@ -968,8 +968,10 @@ async function ask(question) {
               '</div><ul>' + claims.map((c) => '<li>' + esc(c) + '</li>').join('') + '</ul></div>';
           }
         } else if (type === 'answer_revision') {
-          if (d.answer) {
+          if (typeof d.answer === 'string') {
             answerText = d.answer;
+            if (!answerText) answerDiv.textContent = '';
+            else renderThrottled();
             faithWarnHtml = '';
           }
         } else if (type === 'citation_warn') {

@@ -2,7 +2,9 @@
 
 Use --baseline-kb with a checkout's edk2-kb folder to compare the previous
 BM25 implementation. Score only questions whose gold files exist in this
-corpus. Both arms see identical rewrites, a 50-row window and document dedup.
+corpus. By default both arms see identical rewrites, a 50-row window and
+document dedup. --all-sources uses the real SearchEngine.search path on
+the same eligible targets, including all competing sources.
 """
 import argparse
 import importlib.util
@@ -25,6 +27,10 @@ def main():
     ap.add_argument("--baseline-kb", type=Path, required=True)
     ap.add_argument("--baseline-data-dir", type=Path,
                     help="Compare separate builds from the same set of source files")
+    ap.add_argument("--all-sources", action="store_true",
+                    help="Use search(top_k=10, rerank=False) across a lexical-only index")
+    ap.add_argument("--baseline-symbols", action="store_true",
+                    help="Enable exact symbols on both arms for a Phase 6+ baseline")
     ap.add_argument("--output", type=Path)
     args = ap.parse_args()
     spec = importlib.util.spec_from_file_location("baseline", args.baseline_kb / "search_engine.py")
@@ -33,10 +39,14 @@ def main():
     before = baseline.SearchEngine(args.baseline_data_dir or args.data_dir)
     after = SearchEngine(args.data_dir)
     for engine in (before, after):
+        if args.all_sources and engine.chroma_dir.exists():
+            ap.error("--all-sources requires lexical-only indexes")
         engine._load_documents_index()
         engine._connect_fts()
         if not engine._fts_available:
             ap.error("Missing FTS index")
+    if args.baseline_symbols and not getattr(before, "_symbol_index", False):
+        ap.error("Missing symbol index for the first arm")
     if not after._symbol_index:
         ap.error("Missing symbol index for the second arm")
 
@@ -62,12 +72,15 @@ def main():
         result = dict(query=query, kind=item["kind"], targets=sorted(target))
         queries = list(dict.fromkeys([query, rewrite_query(query)]))
         for label, engine in [("before", before), ("after", after)]:
-            groups = []
-            for q in queries:
-                groups += [[], engine._search_bm25(q, 50, "tianocore-docs")]
-            options = {} if label == "before" else dict(
-                exact=engine._search_symbols(query, 50, "tianocore-docs"))
-            rows = engine._fuse_dense_first(groups, 50, query=query, **options)
+            if args.all_sources:
+                rows = engine.search(query, top_k=10, rerank=False, dedup=True)
+            else:
+                groups = []
+                for q in queries:
+                    groups += [[], engine._search_bm25(q, 50, "tianocore-docs")]
+                options = {} if label == "before" and not args.baseline_symbols else dict(
+                    exact=engine._search_symbols(query, 50, "tianocore-docs"))
+                rows = engine._fuse_dense_first(groups, 50, query=query, **options)
             result[label + "_files"] = [canonical(r["file"]) for r in rows[:10]]
             result[label] = next((rank for rank, r in enumerate(rows[:10], 1)
                                   if canonical(r["file"]) in target), None)
