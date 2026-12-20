@@ -216,6 +216,10 @@ Question: {question}
             "data_sources": status["data_sources"],
         }))
 
+    @mcp.custom_route("/pcd-evidence", methods=["GET"])
+    async def pcd_evidence(request: Request) -> JSONResponse:
+        return JSONResponse(_cors({"results": engine.pcd_evidence()}))
+
     @mcp.custom_route("/search", methods=["GET", "POST"])
     async def search(request: Request) -> JSONResponse:
         if request.method == "POST":

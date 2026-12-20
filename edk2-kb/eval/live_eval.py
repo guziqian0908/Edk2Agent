@@ -125,6 +125,8 @@ def summary(rows):
     stats["invalid_rows"] = sum(bool(r["citations"]["invalid"]) for r in answered)
     stats["unchecked"] = sum(r.get("quality", {}).get("status") == "unavailable" for r in answered)
     stats["incomplete"] = sum(r.get("quality", {}).get("status") == "incomplete" for r in answered)
+    for state in ("guarded", "blocked"):
+        stats[state] = sum(r.get("quality", {}).get("status") == state for r in answered)
     stats["warnings"] = sum(any(r["warns"].values()) for r in answered)
     stats["revisions"] = sum(bool(r["metrics"]["drafts"]) for r in answered)
     for key in ("first_ms", "elapsed_ms", "model_calls"):
@@ -170,7 +172,7 @@ def gate(rows):
     standard = [r for r in rows if r["group"] == "standard"]
     missing = sorted({c["id"] for c in cases()} - {r["id"] for r in standard})
     failed = [r["id"] for r in rows if not valid(r) or r["citations"]["invalid"]
-              or r.get("quality", {}).get("status") in ("incomplete", "unavailable", "flagged")
+              or r.get("quality", {}).get("status") in ("incomplete", "unavailable", "flagged", "guarded", "blocked")
               or (r["group"] == "negative" and not negative_ok(r["answer"]))
               or (r["group"] == "standard" and r.get("tier") not in web.TIER_GATES)]
     tiers = {}

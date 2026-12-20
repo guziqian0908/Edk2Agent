@@ -19,6 +19,12 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
     const url = new URL(req.url, 'http://localhost');
     const json = data => res.end(JSON.stringify(data));
     if (url.pathname === '/health') return json({ ready: true });
+    if (url.pathname === '/pcd-evidence') {
+      return json({ results: mode === 'guard' ? [{
+        _pid: 1000, source: 'tianocore-docs', file: 'edk2-InfSpecification/pcd.md',
+        section: 'FixedPcd', content: 'This section must not be present in an INF file that describes a binary only module. [FixedPcd]',
+      }] : [] });
+    }
     if (url.pathname === '/search') {
       searches++;
       if (mode === 'empty') return json({ results: [] });
@@ -57,7 +63,8 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
       prompt = user;
       if (mode === 'fallback') return res.end('data: [DONE]\n\n');
       const cite = mode === 'revision' ? 'cdeadbeef' : mode === 'invalid' ? 'cfeedface' : ids(prompt).at(-1);
-      const answer = (mode === 'coverage' ? 'OpenProtocol and LocateHandleBuffer' :
+      const answer = (mode.startsWith('guard') ? 'A binary only module must use FixedPcd. INVALID_DRAFT' :
+        mode === 'coverage' ? 'OpenProtocol and LocateHandleBuffer' :
         mode === 'loop' && data.frequency_penalty !== 2 ? 'Repeated claim in a long paragraph!'.repeat(6) :
         'Evidence answer') + ' [' + cite + ']';
       const part = { choices: [{ delta: { content: answer }, finish_reason: 'stop' }] };
@@ -261,6 +268,20 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.match(recovered('answer_revision')[0].answer, /Evidence answer/);
   assert.equal(JSON.parse(judgment).answer, recovered('answer_revision')[0].answer);
   assert.equal(answerCache.getExact('为什么发生重复？', 'local-test'), null);
+
+  for (const state of ['guard', 'guard-empty']) {
+    mode = state;
+    const q = 'Can a binary only module use FixedPcd?';
+    const protectedTurn = await ask({ question: q, fresh: true });
+    const done = protectedTurn('done')[0];
+    assert.equal(done.quality.status, state === 'guard' ? 'guarded' : 'blocked');
+    assert.equal(done.quality.revision, 'intercepted');
+    assert.equal(protectedTurn('answer_revision').length, 0);
+    assert.equal(protectedTurn('delta').length, 1);
+    assert.doesNotMatch(protectedTurn('delta')[0].text, /INVALID_DRAFT/);
+    assert.equal(answerCache.getExact(q, 'local-test'), null);
+    if (state === 'guard') assert.match(protectedTurn('delta')[0].text, /must not contain/);
+  }
 
   mode = 'empty';
   const lastPrompt = prompt;

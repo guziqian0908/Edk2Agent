@@ -79,6 +79,8 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { isDegenerate, truncateDegenerate, reviewAnswer, visibleText, coveragePlan, coverageGuidance } = require('./answer-quality');
 const { preferredSource, evidenceNeeds, fillGaps, passage, selectEvidence } = require('./evidence-plan');
+const { holdAnswer, syntaxRequest, guardAnswer } = require('./answer-guard');
+const { inspect } = require('./answer-quality');
 const { lookup, missingSubject, submissionGap, taskGuidance, listMembers } = require('./grounding');
 const { createAnswerCache, isFollowUpQuestion } = require('./similar-cache');
 const {
@@ -1237,6 +1239,9 @@ function buildMessages(question, results, history, prevResults, opts = {}) {
       cid: r.cid || stableCid(r.raw), file: r.raw.file, section: r.section, content: r.body,
     }))));
   }
+  if (syntaxRequest(question)) {
+    guidance.push('按文件逐项引用对应规范中的实际示例，保留字段数量和节名，不要拼接示例。区分源码模块与纯二进制模块，明确核对 must not 和 can 的范围，不把可选项说成强制。');
+  }
   if (opts.lowCoverage) {
     guidance.push('逐项核实依据。只有标题相关或相似名称时，不得推断定义、参数值或操作步骤。将有根据的部分答全，缺少证据的部分明确标出。');
   }
@@ -1834,6 +1839,8 @@ async function handleAsk(req, res) {
       // replayed (their wording is not a stable question). fresh:true bypasses
       // lookup; the regenerated answer still replaces the cache entry later.
       const followUp = isFollowUpQuestion(question);
+      // Validate sensitive drafts before publishing any tokens or revisions.
+      const held = holdAnswer(question) || (followUp && history.some(h => holdAnswer(h?.content || '')));
       const replayHit = (cached, match, similarity) => {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1864,7 +1871,7 @@ async function handleAsk(req, res) {
       let compiledMatch = wikiOn
         ? matchQuestionWiki(question, compiledPages)
         : null;
-      if (!fresh && !followUp) {
+      if (!held && !fresh && !followUp) {
         const cachedAnswer = considerCachedAnswer(
           answerCache, question, model, compiledMatch, { enabled: wikiOn });
         if (cachedAnswer) {
@@ -1897,7 +1904,7 @@ async function handleAsk(req, res) {
       // Semantic (paraphrase) cache: only reached on an exact and lexical miss.
       // Embedding the query is ~tens of ms and lets near-synonym questions
       // reuse a prior generation when the lexical rules do not cover them.
-      if (!fresh && !followUp && SEMANTIC_CACHE) {
+      if (!held && !fresh && !followUp && SEMANTIC_CACHE) {
         const semHit = answerCache.bestSemantic(await embedQuery(question, url), model, question);
         if (semHit && cacheReplayAllowed(semHit.entry, compiledMatch, { enabled: wikiOn })) {
           const cacheStart = Date.now();
@@ -2242,6 +2249,25 @@ async function handleAsk(req, res) {
             calls: filled.calls, fallbackCalls, reserved });
         }
 
+        if (syntaxRequest(question)) {
+          const started = Date.now();
+          turnSearchCalls++;
+          try {
+            const response = await httpJson(url + '/pcd-evidence', {
+              timeoutMs: 5000, headers: { 'X-Trace-Id': traceId },
+            });
+            const refs = response.body?.results;
+            if (Array.isArray(refs) && refs.length) {
+              const pinned = refs.slice(0, 8);
+              const keys = new Set(pinned.map(chunkKey));
+              results = [...pinned, ...results.filter(r => !keys.has(chunkKey(r)))];
+              reserved = pinned.length;
+            }
+          } catch {
+            // Older daemons have ordinary search only. The guard still runs.
+          }
+          turnSearchMs += Date.now() - started;
+        }
         // Assign every result a stable citation id (sha1 of the chunk identity)
         // BEFORE any parallel rerank can reorder things, so the LLM cites by an
         // id that stays valid regardless of display order.
@@ -2509,7 +2535,7 @@ async function handleAsk(req, res) {
                 chars += text.length;
                 tokenCount++;
                 fullAnswer += text;
-                sendSSE(res, 'delta', { text });
+                if (!held) sendSSE(res, 'delta', { text });
               },
               timeoutMs: Math.min(
                 attempt === 1 ? LLM_STREAM_TIMEOUT_MS : Math.max(60000, LLM_STREAM_TIMEOUT_MS / 2),
@@ -2554,7 +2580,7 @@ async function handleAsk(req, res) {
                   chars += text.length;
                   tokenCount++;
                   fullAnswer += text;
-                  sendSSE(res, 'delta', { text });
+                  if (!held) sendSSE(res, 'delta', { text });
                 },
                 timeoutMs: Math.min(LLM_STREAM_TIMEOUT_MS, Math.max(1, remainingMs())),
                 firstTokenMs: 0,
@@ -2659,7 +2685,7 @@ async function handleAsk(req, res) {
           publishEvidence(fbMessages.evidence);
           fullAnswer = fbText;
           tokenCount = Math.max(1, Math.ceil(fbText.length / 4));
-          sendSSE(res, 'delta', { text: fbText });
+          if (!held) sendSSE(res, 'delta', { text: fbText });
           emitTrace({
             traceId, stage: 'llm_fallback', durationMs: Date.now() - fbStart,
             queryHash: qh, status: 'ok', tokens: tokenCount,
@@ -2721,7 +2747,7 @@ async function handleAsk(req, res) {
           fullAnswer = truncateDegenerate(fullAnswer);
           truncated = true;
         }
-        sendSSE(res, 'answer_revision', { answer: fullAnswer });
+        if (!held) sendSSE(res, 'answer_revision', { answer: fullAnswer });
       }
       // Review the exact text and evidence that survived generation recovery.
       const reviewStart = Date.now();
@@ -2735,13 +2761,25 @@ async function handleAsk(req, res) {
           progress: { check: 90, revise: 94, recheck: 97 }[step],
         }),
       });
+      const guard = guardAnswer(question, review, evidence);
+      if (guard) {
+        cacheable = false;
+        review.answer = guard.answer;
+        review.local = inspect(guard.answer, evidence);
+        review.status = guard.status;
+        review.revision = 'intercepted';
+        // Do not leak a rejected claim in a warning or cache record.
+        review.issues = {};
+      }
       const { issues, status, revision, checks, local: cit } = review;
       if (review.answer !== fullAnswer) {
         fullAnswer = review.answer;
         tokenCount = Math.max(tokenCount, Math.ceil(fullAnswer.length / 4));
-        sendSSE(res, 'answer_revision', { answer: fullAnswer });
+        if (!held) sendSSE(res, 'answer_revision', { answer: fullAnswer });
       }
+      if (held) sendSSE(res, 'delta', { text: fullAnswer });
       const quality = { status, revision, checks, cited: cit.used.length,
+        ...(guard ? { reasons: guard.reasons } : {}),
         counts: Object.fromEntries(Object.entries(issues).map(([key, list]) => [key, list.length])) };
       emitTrace({ traceId, stage: 'faithfulness_check', durationMs: Date.now() - reviewStart,
         queryHash: qh, ...quality });
@@ -2775,7 +2813,7 @@ async function handleAsk(req, res) {
       }
       sendSSE(res, 'phase', { step: 'llm_done', text: '回答完成', progress: 100, model, tokens: tokenCount });
       // History is private to this turn. Never replay its evidence globally.
-      if (cacheable && cit.used.length && !cit.invalid.length && !history.length && !prevResults.length &&
+      if (!held && cacheable && cit.used.length && !cit.invalid.length && !history.length && !prevResults.length &&
           !followUp && fullAnswer && !isDegenerate(fullAnswer)) {
         await storeAnswerCache(question, model, stampCacheMeta({
           answer: fullAnswer, quality,

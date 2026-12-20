@@ -71,6 +71,8 @@ writer.update(ready=True)
                 else:
                     self.fail(f"Daemon did not start (exit code {proc.exitcode})")
                 self.assertEqual(health["indexed_documents"], 1)
+                with urllib.request.urlopen(url + "/pcd-evidence", timeout=5) as response:
+                    self.assertEqual(json.load(response)["results"], [])
                 self.assertFalse(health["chroma_available"])
                 with urllib.request.urlopen(url + "/search?query=ReadFlag", timeout=5) as response:
                     self.assertEqual(json.load(response)["results"][0]["file"], file.name)
