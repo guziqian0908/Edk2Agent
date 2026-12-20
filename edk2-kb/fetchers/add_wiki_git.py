@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from init_kb import chunk_text_structured, _is_valid_content  # noqa: E402
+from init_kb import chunk_text_structured, _is_valid_content, build_symbol_index  # noqa: E402
 
 KB_DATA = Path(os.environ.get(
     "EDK2_KB_DATA", str(Path.home() / ".edk2-opencode" / "kb" / "data")))
@@ -144,6 +144,7 @@ def build_fts(documents):
     conn.executemany(
         "INSERT INTO docs (pid, source, title, url, file, repo, section, body) "
         "VALUES (?,?,?,?,?,?,?,?)", rows)
+    build_symbol_index(conn, rows)
     conn.commit()
     conn.execute("INSERT INTO docs(docs) VALUES('optimize')")
     conn.commit()

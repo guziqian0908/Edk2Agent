@@ -1302,6 +1302,35 @@ class SearchEngine:
             row.update(matched_symbols=names, symbol_weight=weight)
         return rows
 
+    def pcd_evidence(self):
+        """Read complementary passages by document and section, independent of ranking."""
+        self.ensure_ready(timeout=10)
+        # Avoid generic build-system summaries for file-specific syntax.
+        rules = [
+            ("InfSpecification/", "FIXED_AT_BUILD", "binary only module"),
+            ("ModuleWriteGuide/", "Fixed PCD", "FixedPcdGet"),
+            ("DecSpecification/", "PCD Sections > Example", "[PcdsFixedAtBuild"),
+            ("DscSpecification/", "PcdsPatchableInModule] sections > Examples", "[PcdsFixedAtBuild"),
+            ("InfSpecification/", "2.14 PCD Sections", "five defined PCD types"),
+            ("ModuleWriteGuide/", "PCD access functions", "PcdGet32"),
+            ("ModuleWriteGuide/", "Example: Package.dec", "TokenNumber"),
+            ("InfSpecification/", "3.8 PCD Sections > Examples", "[FixedPcd]"),
+        ]
+        hits = {}
+        for pid, meta in enumerate(self._documents):
+            if meta.get("source") != "tianocore-docs":
+                continue
+            for i, (repo, section, term) in enumerate(rules):
+                if (i in hits or repo not in meta.get("file", "") or
+                        section not in meta.get("section", "")):
+                    continue
+                row = self._attach_content(self._lexical_rows([(pid, 0)]))[0]
+                if term in row["content"]:
+                    hits[i] = row
+            if len(hits) == len(rules):
+                break
+        return [hits[i] for i in sorted(hits)]
+
     def _lexical_rows(self, ordered):
         results: List[Dict[str, Any]] = []
         for pid, rank in ordered:
@@ -1511,13 +1540,14 @@ class SearchEngine:
         wiki_meta = self.data_dir / "tianocore-wiki" / "metadata.json"
         docs_meta = self.data_dir / "tianocore-docs" / "metadata.json"
 
-        wiki_pages = 0
+        files = getattr(self, "_source_files", {})
+        wiki_pages = len(files.get("tianocore-wiki", ()))
         docs_files = 0
 
         if wiki_meta.exists():
             try:
                 with open(wiki_meta, 'r', encoding='utf-8') as f:
-                    wiki_pages = json.load(f).get('total_pages', 0)
+                    wiki_pages = max(wiki_pages, json.load(f).get('total_pages', 0))
             except Exception:
                 pass
 
@@ -1543,6 +1573,8 @@ class SearchEngine:
             'symbol_index': self._symbol_index,
             'indexed_documents': indexed,
             'data_sources': {
+                'uefi-specs': {'files': len(files.get('uefi-specs', ()))},
+                'edk2-mdepkg': {'files': len(files.get('edk2-mdepkg', ()))},
                 'tianocore-wiki': {
                     'pages': wiki_pages,
                     'status': 'downloaded' if wiki_pages > 0
@@ -1566,6 +1598,10 @@ class SearchEngine:
         if doc_index.exists():
             with open(doc_index, 'r', encoding='utf-8') as f:
                 self._documents = json.load(f)
+                self._source_files = {}
+                for doc in self._documents:
+                    if doc.get("file"):
+                        self._source_files.setdefault(doc.get("source"), set()).add(doc["file"])
 
     def _format_source(self, source: str) -> str:
         return SOURCE_DISPLAY.get(source, source)

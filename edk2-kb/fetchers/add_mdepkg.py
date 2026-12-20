@@ -129,7 +129,7 @@ def process():
         return documents, existing - mdepkg_count
     files = [p for p in SRC.rglob("*")
              if p.is_file() and p.suffix.lower() in EXTS
-             and "Library" not in p.relative_to(SRC).parts]
+             and p.relative_to(SRC).parts[0] != "Library"]  # retain Include/Library headers
 
     print(f"Existing documents: {existing}")
     print(f"Files to process (excl Library): {len(files)}")
@@ -147,7 +147,7 @@ def process():
         if len(text) <= 100:
             continue
         chunks = chunk_text(text)
-        url = f"{REPO_URL}/blob/master/{rel}"
+        url = f"{REPO_URL}/blob/master/MdePkg/{rel}"
         for idx, chunk in enumerate(chunks):
             n = len(documents) + len(new_docs)
             doc_file = PROCESSED / f"mdepkg_{n}.txt"
