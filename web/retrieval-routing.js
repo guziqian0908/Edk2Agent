@@ -460,6 +460,7 @@ function isNoiseChunk(r) {
 function wantsCommitCorpus(question) {
   const q = String(question || '');
   if (/\b[0-9a-f]{7,40}\b/i.test(q) && /commit|提交|\bpr\b|pull request/i.test(q)) return true;
+  if (/(?:\bPR\b|pull request|合并请求)\s*#?\s*\d+/i.test(q)) return true;
   if (/这次提交|该提交|这个\s*commit|commit\s*[0-9a-f]{6,}/i.test(q)) return true;
   return false;
 }
@@ -480,7 +481,7 @@ function preciseAnchors(question) {
   for (const m of q.matchAll(/\b\d+\.\d+\.\d+(?:\.\d+)*\b/g)) add(m[0]);
   for (const m of q.matchAll(/(?:§|章节|section|第)\s*(\d{1,2}\.\d{1,2})\b/gi)) add(m[1]);
   for (const m of q.matchAll(/\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]{2,}\b/g)) add(m[0]);
-  for (const m of q.matchAll(/\b[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]+)+\b/g)) add(m[0]);
+  for (const m of q.matchAll(/\b(?:[A-Za-z][a-z0-9]+|[a-z])(?:[A-Z][A-Za-z0-9]+)+\b/g)) add(m[0]);
   for (const m of q.matchAll(/\b[A-Z][A-Z0-9]{7,}\b/g)) add(m[0]);
   for (const m of q.matchAll(/\b([A-Za-z][A-Za-z0-9]{3,})\s*\(/g)) add(m[1]);
   return [...new Set(found)];

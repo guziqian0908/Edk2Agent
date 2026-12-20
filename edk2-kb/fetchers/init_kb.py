@@ -14,6 +14,11 @@ import subprocess
 import hashlib
 import argparse
 from pathlib import Path
+
+if __package__:
+    from .evidence_index import build_symbol_index, rst_to_markdown_headings
+else:
+    from evidence_index import build_symbol_index, rst_to_markdown_headings
 from urllib.parse import urljoin, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -617,19 +622,14 @@ def _find_break(lines: List[str], start: int, end: int, min_len: int) -> int:
     shift proxy: adjacent lines share few terms). Never cuts inside a fenced
     code block or a markdown table — those always stay whole.
     """
-    # Mark forbidden regions: inside ``` fences and inside tables.
-    in_fence = False
+    # Fenced blocks and tables have already been grouped into single entries.
     candidates = []  # (priority, index) index = line start
+    chars = 0
     for i in range(start, end):
+        if i > start:
+            chars += len(lines[i - 1]) + 1
         line = lines[i]
-        if _FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        if _TABLE_LINE_RE.match(line):
-            continue
-        if i <= start + min_len:
+        if i == start or chars < min_len:
             continue
         prio = 0
         stripped = line.strip()
@@ -644,12 +644,12 @@ def _find_break(lines: List[str], start: int, end: int, min_len: int) -> int:
         candidates.append((prio, i))
     if not candidates:
         return end
-    candidates.sort(key=lambda c: (-c[0], c[1]))
+    candidates.sort(key=lambda c: (-c[0], -c[1]))
     # Lexical gap among priority-1 candidates: pick the one whose term sets
     # (current vs next line) overlap least — a cheap topic-shift detector
     # (NLP-free semantic boundary proxy, zero model cost).
     p1 = [i for p, i in candidates if p == 1]
-    if p1 and len(p1) > 1:
+    if candidates[0][0] == 1 and len(p1) > 1:
         def terms(line: str) -> set:
             return {w.lower() for w in re.split(r'[\s\W_]+', line) if len(w) > 2}
         best, best_gap = p1[0], -1.0
@@ -673,34 +673,86 @@ def _split_long_text(text: str, chunk_size: int = 2000,
     """Split an over-long section body at safe boundaries.
 
     Splits land at rule-sentence starts / paragraph breaks / sentence ends /
-    lexical-gap (topic-shift) boundaries, never inside code fences or tables.
+    lexical-gap (topic-shift) boundaries. Oversized tables and examples
+    are split by row with their header or fence repeated.
     ``overlap`` is sentence-anchored: 0 by default (chunks start at the next
     boundary — section paths are prefixed, so continuity does not rely on
     duplicated text; a value >0 keeps that many trailing characters).
     """
-    if len(text) <= chunk_size:
+    if len(text) <= chunk_size or chunk_size <= 0:
         return [text]
-    lines = text.split('\n')
-    parts: List[str] = []
+    # Keep ordinary tables and examples intact. For oversized blocks
+    # repeat table headers or fence markers and split only between lines.
+    # A PDF paragraph may itself be a single line several pages long.
+    lines = []
+    block = []
+    fence = None
+
+    def emit_block(rows, marker=None):
+        if len('\n'.join(rows)) <= chunk_size:
+            lines.append('\n'.join(rows))
+            return
+        if marker:
+            header = rows[:1]
+            tail = [marker]
+            rows = rows[1:-1] if marker == rows[-1].strip() else rows[1:]
+        else:
+            header = rows[:2] if len(rows) > 1 and re.fullmatch(r'[ |:\-\t]+', rows[1]) else []
+            tail = []
+            rows = rows[len(header):]
+        group = []
+        overhead = sum(len(s) + 1 for s in header + tail)
+        size = overhead
+        for row in rows:
+            if group and size + len(row) > chunk_size:
+                lines.append('\n'.join(header + group + tail))
+                size, group = overhead, []
+            group.append(row)
+            size += len(row) + 1
+        lines.append('\n'.join(header + group + tail))
+
+    for line in text.split('\n'):
+        marker = _FENCE_RE.match(line)
+        if fence:
+            block.append(line)
+            if marker and marker.group(1) == fence:
+                emit_block(block, fence)
+                block, fence = [], None
+            continue
+        if _TABLE_LINE_RE.match(line):
+            block.append(line)
+            continue
+        if block:
+            emit_block(block, fence)
+            block = []
+        if marker:
+            fence = marker.group(1)
+            block = [line]
+            continue
+        while len(line) > chunk_size:
+            cut = line.rfind(' ', chunk_size // 2, chunk_size)
+            if cut < 1:
+                cut = chunk_size
+            lines.append(line[:cut])
+            line = line[cut:].lstrip()
+        lines.append(line)
+    if block:
+        emit_block(block, fence)
+    parts = []
     start = 0
-    total = len(lines)
-    while start < total:
-        remain = sum(len(l) + 1 for l in lines[start:])
-        if remain <= chunk_size:
-            parts.append('\n'.join(lines[start:]).strip())
-            break
-        # End candidate: prefer a boundary near chunk_size; fall back hard-cut.
+    while start < len(lines):
         limit = start + 1
-        acc = 0
-        while limit < total and acc < chunk_size:
-            acc += len(lines[limit]) + 1
+        size = len(lines[start])
+        while limit < len(lines) and size + 1 + len(lines[limit]) <= chunk_size:
+            size += len(lines[limit]) + 1
             limit += 1
-        end = _find_break(lines, start, min(limit, total), min_chunk_size)
+        end = (limit if limit == len(lines) else
+               _find_break(lines, start, limit, min_chunk_size))
         part = '\n'.join(lines[start:end]).strip()
-        if len(part) >= min_chunk_size:
+        if part:
             parts.append(part)
         start = end
-    return [p for p in parts if p] or [text]
+    return parts or [text]
 
 
 def chunk_text_structured(text: str, chunk_size: int = 2000,
@@ -742,8 +794,8 @@ def chunk_text_structured(text: str, chunk_size: int = 2000,
             return
         section = section_path()
         level = section_level()
-        if len(body) <= chunk_size or not section:
-            # Short section, or no heading context: keep as a single chunk.
+        if len(body) <= chunk_size:
+            # Short section, including an introductory paragraph.
             if section:
                 body = f"Section: {section}\n{body}"
             chunks.append({'text': body, 'position': f"0-{len(body)}",
@@ -751,12 +803,16 @@ def chunk_text_structured(text: str, chunk_size: int = 2000,
             return
         # Long section: split at safe boundaries, prefix the section path.
         for i, sub in enumerate(_split_long_text(body, chunk_size, overlap)):
-            sub_body = f"Section: {section}\n{sub}"
+            sub_body = f"Section: {section}\n{sub}" if section else sub
             chunks.append({'text': sub_body, 'position': f"{i}:{len(sub)}",
                            'section': section, 'section_level': level})
 
+    fence = None
     for line in lines:
-        m = _MARKDOWN_HEADING_RE.match(line.strip())
+        marker = _FENCE_RE.match(line)
+        if marker and (not fence or marker.group(1) == fence):
+            fence = None if fence else marker.group(1)
+        m = None if fence else _MARKDOWN_HEADING_RE.match(line.strip())
         if m:
             flush()
             level = len(m.group(1))
@@ -770,33 +826,6 @@ def chunk_text_structured(text: str, chunk_size: int = 2000,
     flush()
 
     return chunks if chunks else chunk_text(text, chunk_size, overlap)
-
-
-_RST_UNDERLINE_CHARS = '=-~^"`+*:'
-
-def rst_to_markdown_headings(text: str) -> str:
-    """Convert reStructuredText section headings to markdown ``#`` headings.
-
-    RST titles are written as a bare line followed by an underline of a single
-    punctuation character (``=`` for h1, ``-`` h2, ``~`` h3, ``^`` h4, ...).
-    ``chunk_text_structured`` only understands markdown headings, so convert
-    them so spec chapters keep their section path during chunking. Directive
-    lines (``.. foo::``) and blank leading space are dropped as boilerplate.
-    """
-    lines = text.split('\n')
-    out: List[str] = []
-    for i, line in enumerate(lines):
-        # An underline is a run (>=2) of one punctuation char.
-        if re.fullmatch(r'([=\-~^"`+*:])\1+', line):
-            if i > 0:
-                title = lines[i - 1].strip()
-                if title and not title.startswith('.. ') and not title.startswith('#'):
-                    out[-1] = '#' * 4 + ' ' + title
-            continue
-        if line.lstrip().startswith('.. '):
-            continue
-        out.append(line)
-    return '\n'.join(out)
 
 
 def process_documents() -> int:
@@ -1375,6 +1404,7 @@ def build_fts_index() -> int:
     conn.executemany(
         "INSERT INTO docs (pid, source, title, url, file, repo, section, body) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    build_symbol_index(conn, rows)
     conn.commit()
     conn.execute(
         "INSERT INTO docs(docs) VALUES('optimize')")
