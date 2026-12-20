@@ -8,7 +8,7 @@ function preferredSource(q) {
   if (/(?:\bPR\b|pull request|合并请求)\s*#?\s*\d+/i.test(q)) return 'edk2-prs';
   if (/(?:commit|提交)\s*[:：]?\s*[a-f0-9]{7,40}\b/i.test(q)) return 'edk2-commits';
   if (/MdePkg|源码|源代码|头文件|函数实现|source code|header file|\.h\b/i.test(q)) return 'edk2-mdepkg';
-  if (/提交信息|贡献流程|commit (?:message|format)|patchcheck|uncrustify/i.test(q)) return 'tianocore-wiki';
+  if (/提交信息|贡献流程|(?:提交|发送|投递).{0,12}补丁|commit (?:message|format)|patchcheck|uncrustify/i.test(q)) return 'tianocore-wiki';
   if (/\b(?:INF|DSC|DEC|FDF|PCD)\b|编译|编码规范|排版|空白/i.test(q)) return 'tianocore-docs';
   if (/\b(?:UEFI|ACPI|PI)\b.*(?:规范|spec)|\b(?:PPI|HOB|TPL|Boot Services|Runtime Services|ExitBootServices|OpenProtocol|LocateHandleBuffer|HandleProtocol|GetVariable|SetVariable|EFI_[A-Z0-9_]+)\b/i.test(q)) return 'uefi-specs';
   return 'tianocore-docs';
@@ -37,6 +37,12 @@ function evidenceNeeds(question, subQueries = []) {
     const src = /^(PPI|HOB|TPL|Boot Services|Runtime Services)$/i.test(term)
       ? 'uefi-specs' : format ? 'tianocore-docs' : preferred;
     add(term, term + hint, src, [term.toLowerCase()], true);
+  }
+  // C accessors are a distinct requirement from file format syntax.
+  if (/\bPCDs?\b/i.test(question) && /\bC\s*(?:代码|code\b|source\b)|\bPcdLib\b/i.test(question)) {
+    const q = 'PcdGet32 PcdGet8 PcdGetBool FixedPcdGet32 PcdLib';
+    needs.set('pcd accessors', { label: 'PCD accessors', q, source: 'tianocore-docs',
+      tokens: terms(q).filter(t => t !== 'pcdlib'), literal: false, minMatches: 1 });
   }
   for (const sub of subQueries) {
     const tokens = terms(sub).slice(0, 6);
@@ -73,9 +79,11 @@ function relevance(need, r) {
   if (!body.trim() || (isNoiseChunk(r) && r.source !== need.source)) return 0;
   const head = [r.section, r.title].filter(Boolean).join(' ');
   const matches = need.tokens.filter(t => contains(head + ' ' + body, t));
-  if (matches.length < Math.ceil(need.tokens.length * .6)) return 0;
+  if (matches.length < (need.minMatches ?? Math.ceil(need.tokens.length * .6))) return 0;
   const heading = matches.filter(t => contains(head, t)).length;
-  return (matches.length + heading) / need.tokens.length + (need.source === r.source ? .5 : 0);
+  const formatSpec = need.literal && /^(?:DEC|DSC|INF|FDF)$/i.test(need.label) &&
+    (r.file || '').toLowerCase().includes(need.label.toLowerCase() + 'specification/');
+  return (formatSpec ? 2 : 0) + (matches.length + heading) / need.tokens.length + (need.source === r.source ? .5 : 0);
 }
 
 // Reserve a representative for each need before filling with ranked extras.
@@ -112,4 +120,4 @@ async function fillGaps(ranked, pool, needs, search, budget = 2) {
   return { results, missing, calls: gaps.length, reserved: selected.length };
 }
 
-module.exports = { preferredSource, evidenceNeeds, selectEvidence, fillGaps, passage };
+module.exports = { contains, preferredSource, evidenceNeeds, selectEvidence, fillGaps, passage };
