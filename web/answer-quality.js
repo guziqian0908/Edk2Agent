@@ -94,6 +94,18 @@ function inspect(answer, evidence, plan = []) {
 }
 
 const fields = ['unsupported', 'misattributed', 'uncited', 'missing'];
+const reviewFormat = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'evidence_review', strict: true,
+    schema: {
+      type: 'object', additionalProperties: false, required: ['checked', ...fields],
+      properties: Object.fromEntries(['checked', ...fields].map(k =>
+        [k, { type: 'array', items: { type: 'string' } }])),
+    },
+  },
+};
+
 function parseReview(text, used) {
   try {
     const raw = String(text).trim().replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/i, '$1');
@@ -102,7 +114,8 @@ function parseReview(text, used) {
       if (!Array.isArray(value[key]) ||
           value[key].some(s => typeof s !== 'string' || !s.trim())) return null;
     }
-    const checked = new Set(value.checked.map(s => s.trim().toLowerCase()));
+    const checked = new Set(value.checked.map(s => s.trim().toLowerCase()
+      .replace(/^\[(c[0-9a-f]{6,12})\]$/, '$1')));
     if (checked.size !== used.length || !used.every(id => checked.has(id))) return null;
     return Object.fromEntries(fields.map(k => [k, value[k].slice(0, 6).map(s => s.trim().slice(0, 180))]));
   } catch { return null; }
@@ -115,6 +128,7 @@ const judge = [
   'Report unsupported claims without evidence, misattributed claims citing the wrong passage even if another passage supports them, and uncited factual claims. Flag contradictions. A matching word alone is not proof.',
   'Report missing requested comparisons, steps or subquestions. Explicitly stating what cannot be established is sufficient only where evidence is actually lacking.',
   'On recheck, verify corrections, new details and coverage of the entire question. Earlier findings are hints, not a verdict.',
+  'The answerCitationIds field is the complete list of references used by the writer. Check every one and return those IDs in checked. If the list is empty return checked=[] and inspect the answer for uncited claims. Do not list unused context IDs.',
   'Output only JSON with arrays checked, unsupported, misattributed, uncited, missing. checked must list all distinct inline citation IDs in the answer as bare strings without brackets, including unknown IDs. For the other arrays give short specific findings in the language of the question, up to six per array. Use [] only for an empty category.',
 ].join('\n');
 
@@ -168,7 +182,8 @@ async function reviewAnswer({ question, answer, evidence, needs, tier, complete,
   const check = async (text, audit, previous) => {
     result.checks++;
     phase(previous ? 'recheck' : 'check');
-    const raw = await call(judge, { answer: text, previous }, { timeoutMs: 25000, maxTokens: 1200 });
+    const raw = await call(judge, { answer: text, previous, answerCitationIds: audit.used },
+      { timeoutMs: 25000, maxTokens: 1200, responseFormat: reviewFormat });
     return parseReview(raw, audit.used);
   };
   const first = await check(answer, local);
@@ -229,4 +244,64 @@ function visibleText() {
   };
 }
 
-module.exports = { visibleText, coveragePlan, coverageGuidance, inspect, parseReview, reviewAnswer };
+// Find the second occurrence of the unit that actually repeated three
+// times. Shared example headings, fences, prefixes and boilerplate lines
+// in different code blocks do not imply a loop.
+function repetitionCut(text) {
+  if (!text || text.length < 80) return -1;
+  const seen = new Map();
+  let fence = '', section = '', start = 0, lastCode = '', streak = 0;
+  function record(unit, offset) {
+    const key = unit.replace(/\s+/g, '');
+    if (key.length < 6) return -1;
+    const positions = seen.get(key) || [];
+    if (positions.length === 2) return positions[1];
+    positions.push(offset);
+    seen.set(key, positions);
+    return -1;
+  }
+  for (const line of text.matchAll(/[^\n]*\n|[^\n]+$/g)) {
+    const raw = line[0];
+    const marker = raw.trim().match(/^(\x60{3,}|~{3,})/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length) {
+        fence = '';
+        const cut = record(section + '\n' + text.slice(start, line.index + raw.length), start);
+        if (cut >= 0) return cut;
+      } else {
+        const key = raw.trim();
+        streak = key && key === lastCode ? streak + 1 : 1;
+        lastCode = key;
+        if (key.length >= 6 && streak >= 3) return start;
+      }
+      continue;
+    }
+    if (/^\s*#{1,3}\s/.test(raw)) section = raw.trim();
+    if (marker) {
+      fence = marker[1];
+      start = line.index;
+      lastCode = '';
+      continue;
+    }
+    const label = /^\s*(?:[-*]\s+)?(?:\*\*[^*]+\*\*[：:]?|[^：:\n]{1,24}[：:])\s*$/;
+    if (label.test(raw) || /^\s*(?:#{1,6}\s|(?:\[c[0-9a-f]{6,12}\]\s*)+$)/i.test(raw)) continue;
+    let offset = line.index;
+    for (const part of raw.split(/(?<=[。！？!?])/)) {
+      const cut = record(part, offset);
+      if (cut >= 0) return cut;
+      offset += part.length;
+    }
+  }
+  return -1;
+}
+
+function isDegenerate(text) {
+  return repetitionCut(text) >= 0;
+}
+
+function truncateDegenerate(text) {
+  const cut = repetitionCut(text);
+  return cut > 0 ? text.slice(0, cut).trim() : text;
+}
+
+module.exports = { isDegenerate, truncateDegenerate, visibleText, coveragePlan, coverageGuidance, inspect, parseReview, reviewAnswer };

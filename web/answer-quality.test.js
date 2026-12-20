@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { reviewAnswer, inspect, parseReview, coveragePlan, visibleText } = require('./answer-quality');
+const { isDegenerate, truncateDegenerate, reviewAnswer, inspect, parseReview, coveragePlan, visibleText } = require('./answer-quality');
 const { evidenceNeeds } = require('./evidence-plan');
 
 const evidence = [
@@ -138,4 +138,35 @@ test('do not expose hidden text even when tags are split across tokens', () => {
   }
   assert.equal(visibleText()('A<think>unfinished', true), 'A');
   assert.equal(visibleText()('i < n && sizeof(UINT32) < 8', true), 'i < n && sizeof(UINT32) < 8');
+});
+
+test('review exposes used IDs, accepts brackets and rejects an unchecked reference', async () => {
+  const one = 'ReadFlag 默认值为 0x10 [c11111111]。';
+  const result = await run([verdict({ checked: ['[c11111111]'] })],
+    { answer: one, question: 'ReadFlag', needs: [] });
+  assert.equal(result.status, 'checked');
+  assert.deepEqual(result.calls[0].data.answerCitationIds, ['c11111111']);
+  const format = result.calls[0].opts.responseFormat;
+  assert.equal(format.type, 'json_schema');
+  assert.ok(format.json_schema.schema.required.includes('checked'));
+  assert.equal(parseReview(verdict({ checked: ['[c11111111]'] }), ['c11111111', 'c22222222']), null);
+  assert.equal(parseReview(verdict({ checked: ['[c11111111]'] }), []), null);
+});
+
+test('distinct code examples with common lines and headings survive loop checks', () => {
+  const blocks = [1, 2, 3, 4].map(n =>
+    '- **命令示例**：\n\x60\x60\x60ini\n[Common]\n' + 'gCommonSpace.'.repeat(5) + n + '\n\x60\x60\x60\n');
+  assert.equal(isDegenerate(blocks.join('')), false);
+  assert.equal(isDegenerate(blocks.join('').replaceAll('**命令示例**', '示例配置')), false);
+  assert.equal(isDegenerate(blocks[0].repeat(3)), true);
+  assert.equal(isDegenerate(['DEC', 'DSC', 'INF'].map(s => '### ' + s + '\n' + blocks[0]).join('')), false);
+  assert.equal(isDegenerate('Header.\n\x60\x60\x60c\n' + 'return EFI_NOT_FOUND;\n'.repeat(6)), true);
+});
+
+test('truncation cuts the repeating passage, preserving earlier incidental duplicates', () => {
+  const intro = 'A shared line.\n'.repeat(2) + 'Useful text with a different ending.\n';
+  const sentence = 'A genuinely repeating statement!';
+  assert.equal(truncateDegenerate(intro + sentence.repeat(3)), (intro + sentence).trim());
+  const prefix = 'Long but shared prefix, context and examples '.repeat(2);
+  assert.equal(isDegenerate([1, 2, 3].map(n => prefix + n).join('\n')), false);
 });

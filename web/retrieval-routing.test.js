@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const {
+  classifyQuestion,
   selectFocusQueries,
   routeQuery,
   retrievalParams,
@@ -288,4 +289,16 @@ test('merge keeps the old interleave when routing is off, or the question names 
   }, ON);
   assert.equal(plain[0].file, 'a.md');
   assert.ok(plain.some((r) => r.file === '3141_connectcontroller.md'));
+});
+
+test('technical nouns do not override the actual question', () => {
+  for (const q of ['PCD 是什么？', 'DSC 文件是干什么的？', '什么是 INF 文件？',
+    'UEFI 协议有什么作用？', 'commit 签名是什么意思？']) {
+    assert.equal(classifyQuestion(q), 'what', q);
+  }
+  assert.equal(classifyQuestion('DEC 文件格式是什么？'), 'format');
+  assert.equal(classifyQuestion('驱动怎么编写？'), 'howto');
+  assert.equal(classifyQuestion('PCD 有哪些类型？'), 'list');
+  assert.equal(classifyQuestion('PCD 和宏有什么区别？'), 'compare');
+  assert.equal(classifyQuestion('DriverBinding'), 'general');
 });

@@ -388,10 +388,13 @@ function classifyQuestion(question) {
     if (regex.test(q)) return type;
   }
 
-  if (/commit|提交|签名|sign/.test(q)) return 'format';
-  if (/驱动|driver|protocol|协议/.test(q)) return 'howto';
-  if (/pcd|inf|dsc|dec/.test(q)) return 'format';
-  if (/启动|boot|pei|dxe/.test(q)) return 'what';
+  // A technical noun alone does not request a template or a tutorial.
+  // In Chinese the intent commonly comes after the noun.
+  if (/区别|差异|对比|比较|\bvs\.?\s|difference between/.test(q)) return 'compare';
+  if (/格式|写法|语法|\b(?:format|syntax)\b/.test(q)) return 'format';
+  if (/是什么|是干什么|含义|作用|做什么|什么用途|什么意思|表示什么/.test(q)) return 'what';
+  if (/怎么|如何|怎样|步骤|流程/.test(q)) return 'howto';
+  if (/有哪些|有几种|列出/.test(q)) return 'list';
 
   return 'general';
 }

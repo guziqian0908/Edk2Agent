@@ -13,7 +13,7 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edk2-evidence-'));
   let searches = 0, analyses = 0, ranks = 0;
   const calls = [];
-  let prompt, judgment, mode = 'normal';
+  let prompt, judgment, reviewFormat, mode = 'normal';
   const ids = text => [...text.matchAll(/^\[(c[a-f0-9]{8})\] /gm)].map(m => m[1]);
   const upstream = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -60,6 +60,25 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
         mode === 'loop' && data.frequency_penalty !== 2 ? 'Repeated claim in a long paragraph!'.repeat(6) :
         'Evidence answer') + ' [' + cite + ']';
       const part = { choices: [{ delta: { content: answer }, finish_reason: 'stop' }] };
+      if (mode === 'budget' || mode === 'context-limit' || mode === 'budget-first') {
+        if (data.messages.length === 2 && mode !== 'budget-first') {
+          part.choices[0].finish_reason = 'length';
+          return res.end('data: ' + JSON.stringify(part) + '\n\ndata: [DONE]\n\n');
+        }
+        if (mode === 'context-limit') {
+          res.writeHead(400);
+          return res.end('context too long');
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (mode === 'budget-first') {
+          delete part.choices[0].finish_reason;
+          res.write('data: ' + JSON.stringify(part) + '\n\n');
+        }
+        // Deliberately keep the connection active past the generation deadline.
+        const timer = setInterval(() => res.write(': heartbeat\n\n'), 20);
+        res.on('close', () => clearInterval(timer));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       if (mode === 'private') {
         for (const delta of [{ reasoning_content: 'hidden' }, { content: '<thi' },
@@ -83,6 +102,7 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
     if (sys.includes('strict fact-checker')) {
       if (mode === 'malformed') return complete('unparseable');
       judgment = user;
+      reviewFormat = data.response_format;
       const { answer, previous } = JSON.parse(user);
       const checked = [...new Set([...answer.matchAll(/\[(c[a-f0-9]{8})\]/g)].map(m => m[1]))];
       if (mode === 'recheck-fail' && previous) return complete('{}');
@@ -111,9 +131,9 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
     HOST: '127.0.0.1', PORT: '0', KB_DATA_DIR: dir, LLM_API_KEY: 'offline-test',
     EDK2_TRACE_FILE: path.join(dir, 'trace.jsonl'), LLM_MODEL: 'local-test',
     LLM_BASE_URL: url, RERANK_SERVER: url, ENABLE_RERANK: 'true',
-    L3_FAITHFULNESS_CHECK: 'true', L3_REVISION: 'true', SEMANTIC_CACHE: 'false',
+    LLM_JSON_SCHEMA: 'false', L3_FAITHFULNESS_CHECK: 'true', L3_REVISION: 'true', SEMANTIC_CACHE: 'false',
     RELATIONAL_QUERY_EXPANSION: 'false', FOCUS_TOPIC_ROUTING: 'false',
-    RATE_LIMIT_ASK: '100', LLM_CTX_CHARS_COMPLEX: '16000',
+    LLM_TOTAL_BUDGET_MS: '800', RATE_LIMIT_ASK: '100', LLM_CTX_CHARS_COMPLEX: '16000',
   });
   const { server, answerCache } = require('./server');
   await once(server, 'listening');
@@ -132,6 +152,10 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   }
 
   const live = await ask();
+  assert.equal(reviewFormat, undefined);
+  const guidance = prompt.split('只能从这里逐字复制').at(-1);
+  assert.deepEqual([...guidance.matchAll(/\[(c[a-f0-9]{8})\]/g)].map(m => m[1]), ids(prompt));
+  assert.ok(live('done')[0].modelCalls >= 2);
   const lists = live('results');
   assert.ok(ranks > 0 && lists.some(e => e.reranked));
   const evidence = lists.at(-1).results;
@@ -152,12 +176,15 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.deepEqual(cached('results')[0].results, evidence);
 
   const before = analyses;
+  process.env.LLM_JSON_SCHEMA = 'true';
   mode = 'revision';
   const fixed = await ask({ fresh: true });
   assert.ok(searches > count && analyses > before);
   assert.match(fixed('answer_revision')[0].answer, /Corrected/);
   assert.deepEqual(fixed('citation_warn'), []);
   assert.equal(fixed('done')[0].quality.checks, 2);
+  assert.equal(fixed('done')[0].modelCalls, live('done')[0].modelCalls + 2);
+  assert.equal(reviewFormat.json_schema.name, 'evidence_review');
   assert.equal(fixed('done')[0].quality.revision, 'accepted');
   assert.match(JSON.parse(judgment).answer, /Corrected/);
   assert.deepEqual(fixed('faithfulness_warn'), []);
@@ -203,6 +230,25 @@ test('prompt evidence survives reranking, revisions, cache replay and history', 
   assert.equal(partial('done')[0].quality.status, 'incomplete');
   assert.match(partial('faithfulness_warn')[0].note, /截断/);
   assert.equal(answerCache.getExact('为什么回答中断？', 'local-test'), null);
+
+  mode = 'budget-first';
+  const slow = await ask({ question: '为什么首轮一直输出？', fresh: true });
+  assert.match(slow('delta')[0].text, /Evidence answer/);
+  assert.equal(slow('done')[0].quality.status, 'incomplete');
+  assert.equal(answerCache.getExact('为什么首轮一直输出？', 'local-test'), null);
+
+  mode = 'budget';
+  const timed = await ask({ question: '为什么续写超时？', fresh: true });
+  assert.match(timed('delta')[0].text, /Evidence answer/);
+  assert.equal(timed('done')[0].quality.status, 'incomplete');
+  assert.equal(timed('done')[0].modelCalls, live('done')[0].modelCalls);
+  assert.equal(answerCache.getExact('为什么续写超时？', 'local-test'), null);
+
+  mode = 'context-limit';
+  const limited = await ask({ question: '为什么续写超过上下文？', fresh: true });
+  assert.match(limited('delta')[0].text, /Evidence answer/);
+  assert.equal(limited('done')[0].quality.status, 'incomplete');
+  assert.equal(answerCache.getExact('为什么续写超过上下文？', 'local-test'), null);
 
   mode = 'private';
   const safe = await ask({ question: '为什么分段返回？', fresh: true });

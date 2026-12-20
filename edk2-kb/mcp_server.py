@@ -25,7 +25,6 @@ Endpoints:
 """
 
 import argparse
-import asyncio
 import json
 import os
 import socket
@@ -35,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
+import uvicorn
 from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -210,6 +210,9 @@ Question: {question}
             "ready": status["ready"],
             "load_error": engine.load_error,
             "indexed_documents": status["indexed_documents"],
+            "chroma_available": status["chroma_available"],
+            "fts_available": status["fts_available"],
+            "symbol_index": status["symbol_index"],
             "data_sources": status["data_sources"],
         }))
 
@@ -300,9 +303,17 @@ class _StateWriter:
         self.state_file = Path(state_file)
         self._lock = threading.Lock()
         self._data: Dict[str, Any] = {}
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self.state_file.unlink(missing_ok=True)
 
     def update(self, **kwargs) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._data.update(kwargs)
             self._write()
 
@@ -383,22 +394,19 @@ def main() -> None:
                      daemon=True, name="kb-ready-watcher").start()
 
     try:
-        asyncio.run(mcp.run_http_async(
-            transport="http",
-            host=host,
-            port=port,
-            path="/mcp",
-            sockets=[sock],
-            show_banner=False,
-            log_level="warning",
-        ))
+        # Uvicorn owns the pre-bound socket. FastMCP provides the ASGI
+        # application, including the MCP lifespan and custom HTTP routes.
+        app = mcp.http_app(path="/mcp", transport="http")
+        config = uvicorn.Config(app, host=host, port=port, lifespan="on",
+                                log_level="warning", timeout_graceful_shutdown=5)
+        uvicorn.Server(config).run(sockets=[sock])
     finally:
         try:
             sock.close()
         except Exception:
             pass
         try:
-            state_file.unlink(missing_ok=True)
+            writer.close()
         except Exception:
             pass
 
